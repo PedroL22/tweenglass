@@ -45,7 +45,7 @@ RESTART_DEBOUNCE_MS = 600
 # Lossless Scaling–style "base / output" counter, burned into the frames we
 # hand to mpv (so it costs no extra presents). Size is relative to the canvas.
 HUD = ("textoverlay name=hud text=\"\" valignment=top halignment=left xpad=12 ypad=8 "
-       "font-desc=\"Monospace Bold 6\" color=0xFFE6E6E6 draw-shadow=true draw-outline=true outline-color=0xC0000000 "
+       "font-desc=\"Monospace Bold 3\" color=0xFFE6E6E6 draw-shadow=true draw-outline=true outline-color=0xC0000000 "
        "shaded-background=false")
 
 
@@ -253,6 +253,7 @@ class Cadence:
         self.last_hash: bytes | None = None
         self.caps = None
         self.on_resize = None  # callback(w, h) when the source size changes mid-stream
+        self.samples = 65536  # bytes hashed per frame for duplicate detection
         import collections
         self.dup_pts = collections.OrderedDict()  # pts -> is_duplicate (bounded)
         self.arrival = collections.OrderedDict()  # pts -> monotonic arrival time (bounded)
@@ -274,8 +275,9 @@ class Cadence:
         ok, m = buf.map(Gst.MapFlags.READ)
         if ok:
             data = m.data
-            # Sample ~64 KiB spread across the frame: cheap and enough to spot duplicates.
-            step = max(1, len(data) // 65536)
+            # Sample bytes spread across the frame: cheap and enough to spot
+            # duplicates. Fewer for dma-bufs, whose CPU reads are slower.
+            step = max(1, len(data) // self.samples)
             h = hashlib.blake2b(bytes(data[::step]), digest_size=16).digest()
             buf.unmap(m)
             dup = h == self.last_hash
@@ -405,12 +407,33 @@ def monitor_size() -> tuple[int, int]:
     return (1920, 1080)
 
 
-class MpvSink:
-    """Pipe raw BGRA frames into mpv (gpu-next/Vulkan). Only *new* content
-    frames are written, so lsfg-vk interpolates between distinct images."""
+# Zero-copy capture: KWin renders the window into a linear dma-buf on the iGPU
+# and the overlay imports that same buffer on the presenting GPU. With the
+# default shared-memory capture KWin reads every frame back to system memory
+# on its own thread, which cost the overlay ~12 ms per 1440p frame (late buffer
+# releases) and broke 60 fps -> 2x. Linear only: the dGPU can't read the
+# iGPU's tiled layouts.
+DMABUF_CAPS = "video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=(string){XR24,AR24}"
+DRM_FOURCC = {"XR24": 0x34325258, "AR24": 0x34325241}
 
-    def __init__(self, args, Gst, cadence):
+
+class MpvSink:
+    """Feed the presenter (overlay or mpv) with *new* content frames only, so
+    lsfg-vk interpolates between distinct images.
+
+    Raw mode: BGRA bytes over the presenter's stdin.
+    Zero-copy mode (overlay only): each frame's dma-buf fd goes over a
+    SOCK_SEQPACKET socket (SCM_RIGHTS) and the sample stays referenced until
+    the overlay says GTK released it, so PipeWire can't hand that buffer back
+    to KWin while it's still on screen.
+    """
+
+    MAX_IN_FLIGHT = 3  # KWin's window cast pool is ~4 buffers; keep one for it
+
+    def __init__(self, args, Gst, cadence, zero_copy: bool = False, on_import_failed=None):
         self.args, self.Gst, self.cad = args, Gst, cadence
+        self.zero_copy = zero_copy
+        self.on_import_failed = on_import_failed
         self.proc = None
         self.size = None
         self.last_hash = None
@@ -425,12 +448,24 @@ class MpvSink:
         self.closed = False
         self.proc_ms: float | None = None  # EMA: capture arrival -> frame handed to the presenter
         self.proc_n = 0
+        self.sock = None          # zero-copy: our end of the control socket
+        self.in_flight: dict = {}  # zero-copy: frame id -> Gst.Sample held until released
+        self.next_id = 0
+        self.lock = threading.Lock()
 
     def _spawn(self, w: int, h: int):
         import subprocess
         env = dict(os.environ, **lsfg_env(self.args))
         if self.args.sink == "overlay":
-            cmd = [sys.executable, str(Path(__file__).with_name("overlay.py")), str(w), str(h)]
+            cmd = [sys.executable, str(Path(__file__).with_name("overlay.py"))]
+            pass_fds = ()
+            if self.zero_copy:
+                import socket
+                self.sock, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+                cmd += ["--socket", str(child.fileno())]
+                pass_fds = (child.fileno(),)
+            else:
+                cmd += [str(w), str(h)]
             env["GSK_RENDERER"] = "vulkan"
             # GTK's frame clock coalesces our frames once lsfg-vk adds its own
             # presents (30 in -> ~25 drawn at 2x). We only redraw when a new
@@ -444,7 +479,12 @@ class MpvSink:
                 # Mesa's device-select layer with "!" hides every other GPU.
                 env["MESA_VK_DEVICE_SELECT"] = f"{dev['vendor']}:{dev['device']}!"
                 print(f"[probe] overlay GPU: {dev['name']}", flush=True)
-            self._popen(cmd, env)
+            self._popen(cmd, env, pass_fds)
+            if self.zero_copy:
+                child.close()  # the overlay has its own copy
+                self.set_hud(self.hud_text)
+                import threading
+                threading.Thread(target=self._control_reader, daemon=True).start()
             return
         cmd = [
             "mpv", "--no-config", "--really-quiet", "--title=TweenGlass probe",
@@ -469,7 +509,7 @@ class MpvSink:
         print(f"[probe] mpv: {' '.join(cmd)}", flush=True)
         self._popen(cmd, env)
 
-    def _popen(self, cmd, env):
+    def _popen(self, cmd, env, pass_fds=()):
         STATE_DIR.mkdir(parents=True, exist_ok=True)
         # WAYLAND_DEBUG makes libwayland log every request of the mpv process.
         # Each wl_surface.attach of a buffer is one frame handed to the
@@ -477,10 +517,50 @@ class MpvSink:
         # vkQueuePresentKHR. That is the real output frame rate.
         import subprocess
         env = dict(env, WAYLAND_DEBUG="client")
-        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, env=env)
+        stdin = subprocess.DEVNULL if self.zero_copy else subprocess.PIPE
+        self.proc = subprocess.Popen(cmd, stdin=stdin, stderr=subprocess.PIPE, bufsize=0, env=env,
+                                     pass_fds=pass_fds)
         import threading
-        threading.Thread(target=self._writer, daemon=True).start()
+        if not self.zero_copy:
+            threading.Thread(target=self._writer, daemon=True).start()
         threading.Thread(target=self._wayland_reader, daemon=True).start()
+
+    def _send(self, msg: dict, fds=()) -> bool:
+        import socket
+        try:
+            socket.send_fds(self.sock, [json.dumps(msg).encode()], list(fds))
+            return True
+        except (OSError, AttributeError):
+            return False
+
+    def _control_reader(self):
+        """Overlay -> probe: 'release' (GTK is done with a frame) and 'import_failed'."""
+        sock = self.sock
+        while True:
+            try:
+                data = sock.recv(4096)
+            except OSError:
+                break
+            if not data:
+                break
+            msg = json.loads(data)
+            if msg.get("t") == "release":
+                with self.lock:
+                    self.in_flight.pop(msg["id"], None)  # unref: PipeWire may reuse the buffer
+            elif msg.get("t") == "import_failed":
+                print(f"[probe] overlay can't import capture dma-bufs ({msg.get('error')}); "
+                      "falling back to shared-memory capture", flush=True)
+                if self.on_import_failed:
+                    self.on_import_failed()
+        with self.lock:
+            self.in_flight.clear()
+
+    def set_hud(self, text: str) -> None:
+        """Zero-copy mode: the overlay draws the HUD itself (frames aren't touched)."""
+        self.hud_text = text
+        if self.sock is not None and text != self.hud_written:
+            self.hud_written = text
+            self._send({"t": "hud", "text": text})
 
     _ATTACH = re.compile(rb"-> wl_surface#(\d+)\.attach\((?!nil)")
 
@@ -529,6 +609,8 @@ class MpvSink:
         if self.proc is None:
             self.size = (w, h)
             self._spawn(w, h)
+        if self.zero_copy:
+            return self._send_dmabuf(sample, s, w, h)
         if (w, h) != self.size:  # cannot happen with the fixed canvas caps
             return Gst.FlowReturn.OK
         buf = sample.get_buffer()
@@ -562,6 +644,48 @@ class MpvSink:
             buf.unmap(m)
         return Gst.FlowReturn.OK
 
+    def _send_dmabuf(self, sample, s, w: int, h: int):
+        Gst = self.Gst
+        import gi
+        gi.require_version("GstAllocators", "1.0")
+        gi.require_version("GstVideo", "1.0")
+        from gi.repository import GstAllocators, GstVideo
+        buf = sample.get_buffer()
+        self.base_t = self.base_t[-512:]
+        self.written = self.written[-512:]
+        if self.cad.dup_pts.get(buf.pts, False) or self.proc.poll() is not None:
+            return Gst.FlowReturn.OK  # same content as the last frame: nothing new to interpolate
+        with self.lock:
+            if len(self.in_flight) >= self.MAX_IN_FLIGHT:
+                return Gst.FlowReturn.OK  # overlay behind: don't starve KWin's buffer pool
+        fourcc, _, mod = (s.get_value("drm-format") or "XR24").partition(":")
+        mem = buf.peek_memory(0)
+        if fourcc not in DRM_FOURCC or not GstAllocators.is_dmabuf_memory(mem):
+            return Gst.FlowReturn.OK
+        meta = GstVideo.buffer_get_video_meta(buf)
+        fid = self.next_id
+        self.next_id += 1
+        msg = {"t": "frame", "id": fid, "w": w, "h": h, "fourcc": DRM_FOURCC[fourcc],
+               "modifier": int(mod, 16) if mod else 0,
+               "offset": (meta.offset[0] if meta else 0) + mem.offset,
+               "stride": meta.stride[0] if meta else w * 4}
+        with self.lock:
+            self.in_flight[fid] = sample
+        if not self._send(msg, [GstAllocators.dmabuf_memory_get_fd(mem)]):
+            with self.lock:
+                self.in_flight.pop(fid, None)
+            return Gst.FlowReturn.OK
+        now = time.monotonic()
+        self.written.append(now)
+        self.base_t.append(now)
+        t_in = self.cad.arrival.get(buf.pts)
+        if t_in is not None:
+            self.proc_n += 1
+            ms = (now - t_in) * 1000
+            if self.proc_n > 15 and ms < 250:
+                self.proc_ms = ms if self.proc_ms is None else self.proc_ms * 0.9 + ms * 0.1
+        return Gst.FlowReturn.OK
+
     @staticmethod
     def _rate(ts, window: float) -> float:
         now = time.monotonic()
@@ -580,6 +704,12 @@ class MpvSink:
         with self.cv:
             self.closed = True
             self.cv.notify()
+        if self.sock is not None:
+            import socket
+            try:
+                self.sock.shutdown(socket.SHUT_RDWR)  # overlay sees EOF and quits
+            except OSError:
+                pass
         if self.proc and self.proc.poll() is None:
             # Keep the stderr reader alive while mpv exits: with WAYLAND_DEBUG
             # on, an undrained stderr pipe blocks mpv forever (orphan window).
@@ -589,9 +719,14 @@ class MpvSink:
             except Exception:
                 self.proc.kill()
             try:
-                self.proc.stdin.close()
+                if self.proc.stdin:
+                    self.proc.stdin.close()
             except OSError:
                 pass
+        if self.sock is not None:
+            self.sock.close()
+        with self.lock:
+            self.in_flight.clear()
 
 
 QT_MODS = {"ctrl": 0x04000000, "control": 0x04000000, "alt": 0x08000000, "shift": 0x02000000,
@@ -839,6 +974,9 @@ def main() -> None:
     ap.add_argument("--filter", choices=filters.FILTERS, default="off",
                     help="scaling/sharpening filter (GPU): " + ", ".join(filters.FILTERS))
     ap.add_argument("--sharpness", type=float, default=0.5, help="0..1, for fsr / sgsr / bcas")
+    ap.add_argument("--gpu-capture", action="store_true",
+                    help="zero-copy capture: show the window's dma-bufs directly instead of copying "
+                         "frames through system memory (overlay only, not with a filter)")
     ap.add_argument("--no-audio-sync", action="store_true",
                     help="don't delay the captured app's audio to match the overlay")
     ap.add_argument("--audio-offset", type=float, default=0.0,
@@ -912,7 +1050,9 @@ def main() -> None:
     loop = GLib.MainLoop()
     notify = Notifier()
     state = {"pipe": None, "mpv": None, "restart_id": 0, "restarts": 0, "formats": 0, "hud": None,
+             "dmabuf_ok": True,  # cleared for the session if KWin or the GPU can't do it
              "active": False, "target": None, "t0": None, "pid": None}
+    half_rate = {"tries": 0, "seen_full": False, "last": 0.0}  # see half_rate_watch()
 
     def on_msg(_b, msg):
         if msg.type == Gst.MessageType.ERROR:
@@ -925,6 +1065,12 @@ def main() -> None:
                                       "Frame generation continues without it.")
                 args.filter = "off"
                 emit_state("settings")
+            mpv = state["mpv"]
+            if mpv and mpv.zero_copy and "No supported formats" in err.message:
+                # KWin (or this GStreamer) can't give us a linear dma-buf.
+                print("[probe] no linear dma-buf capture; falling back to shared-memory capture", flush=True)
+                fallback_to_shm()
+                return
             print(f"[probe] GStreamer error: {err.message} — reconnecting\n{dbg}", file=sys.stderr)
             schedule_restart()
         elif msg.type == Gst.MessageType.EOS:
@@ -937,23 +1083,35 @@ def main() -> None:
         # ignored and silently fall back to the default source (e.g. the webcam).
         serial = props.get("pipewire-serial")
         target = f"target-object={serial}" if serial is not None else f"path={node}"
-        keepalive = "keepalive-time=500 " if has_presenter else ""
+        zero_copy = bool(state["mpv"] and state["mpv"].zero_copy)
+        if zero_copy:
+            # No keepalive (it would pin one of KWin's few buffers) and no
+            # last-sample ref: every buffer we don't need goes straight back.
+            caps, chain = DMABUF_CAPS, ("appsink name=out emit-signals=true max-buffers=1 drop=true "
+                                        "sync=false enable-last-sample=false")
+            keepalive = ""
+        else:
+            caps, chain = "video/x-raw", sink_chain()
+            keepalive = "keepalive-time=500 " if has_presenter else ""
+        cad.samples = 4096 if zero_copy else 65536
         pipe = Gst.parse_launch(
             f"pipewiresrc name=src fd={fd} {target} do-timestamp=true {keepalive}"
             f"stream-properties=\"props,node.dont-fallback=(boolean)true,node.dont-reconnect=(boolean)true\" "
-            f"! video/x-raw ! queue max-size-buffers=2 leaky=downstream ! {sink_chain()}")
-        if has_presenter and args.filter != "off":
+            f"! {caps} ! queue max-size-buffers={1 if zero_copy else 2} leaky=downstream ! {chain}")
+        if has_presenter and args.filter != "off" and not zero_copy:
             filters.configure(pipe, Gst, args.filter, args.canvas, args.sharpness)
         pipe.get_by_name("src").get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, cad.probe)
         if state["mpv"]:
             pipe.get_by_name("out").connect("new-sample", state["mpv"].on_sample)
-            state["hud"] = pipe.get_by_name("hud")
-            state["hud"].set_property("silent", args.no_hud)
+            state["hud"] = pipe.get_by_name("hud")  # None in zero-copy mode: the overlay draws it
+            if state["hud"] is not None:
+                state["hud"].set_property("silent", args.no_hud)
         bus = pipe.get_bus()
         bus.add_signal_watch()
         bus.connect("message", on_msg)
         pipe.set_state(Gst.State.PLAYING)
         state["pipe"] = pipe
+        state["stream_t0"] = time.monotonic()
 
     def teardown_stream():
         if state["restart_id"]:
@@ -978,8 +1136,13 @@ def main() -> None:
         try:
             build()  # token returned by the previous Start (same window, no dialog)
         except BaseException as e:  # noqa: BLE001 — portal refused; give up on this window
+            if not state["active"]:
+                return False  # turned off while the portal call was in flight: nothing to report
             print(f"[probe] reconnect failed: {e}", file=sys.stderr)
             deactivate("reconnect failed")
+            return False
+        if not state["active"]:
+            teardown_stream()  # turned off while the portal call was in flight
             return False
         print(f"[probe] stream reconnected in {(time.monotonic() - t) * 1000:.0f} ms "
               f"(#{state['restarts']})", flush=True)
@@ -1029,7 +1192,8 @@ def main() -> None:
              settings={"multiplier": args.multiplier, "flow_scale": args.flow_scale,
                        "performance": args.performance, "hud": not args.no_hud, "gpu": args.gpu,
                        "toggle_keys": args.toggle_keys, "filter": args.filter, "sharpness": args.sharpness,
-                       "audio_sync": not args.no_audio_sync, "audio_offset_ms": args.audio_offset})
+                       "audio_sync": not args.no_audio_sync, "audio_offset_ms": args.audio_offset,
+                       "gpu_capture": args.gpu_capture})
 
     def audio_target_ms() -> float:
         mpv = state["mpv"]
@@ -1045,6 +1209,22 @@ def main() -> None:
         if not audio.start(state["pid"], (state["target"] or ("", ""))[0] or "", audio_target_ms()):
             emit("error", message="Audio sync unavailable (needs PipeWire with pw-loopback, pw-metadata and pactl).")
 
+    def use_zero_copy() -> bool:
+        # Filters run in GL on system-memory frames, and mpv reads raw stdin.
+        return args.gpu_capture and args.sink == "overlay" and args.filter == "off" and state["dmabuf_ok"]
+
+    def new_sink():
+        if not has_presenter:
+            return None
+        return MpvSink(args, Gst, cad, zero_copy=use_zero_copy(),
+                       on_import_failed=lambda: GLib.idle_add(fallback_to_shm))
+
+    def fallback_to_shm():
+        if state["dmabuf_ok"]:
+            state["dmabuf_ok"] = False
+            restart_presenter()
+        return False
+
     def activate(app_id: str | None = None, title: str | None = None, quiet: bool = False, pid: int | None = None):
         token = None
         if app_id is not None:
@@ -1052,10 +1232,11 @@ def main() -> None:
                 token = portal.forge_window_token(app_id, title or "")
             except Exception as e:  # noqa: BLE001
                 print(f"[probe] could not pre-select the window ({e}); the portal will ask", file=sys.stderr)
-        state["mpv"] = MpvSink(args, Gst, cad) if has_presenter else None
+        state["mpv"] = new_sink()
         state["active"], state["target"], state["t0"] = True, (app_id, title), time.monotonic()
         state["pid"] = pid
         cad.__init__(Gst)
+        half_rate.update(tries=0, seen_full=False)
         cad.on_resize = schedule_restart
         try:
             build(token)
@@ -1091,7 +1272,7 @@ def main() -> None:
         teardown_stream()
         if state["mpv"]:
             state["mpv"].close()
-        state["mpv"] = MpvSink(args, Gst, cad) if has_presenter else None
+        state["mpv"] = new_sink()
         try:
             build()  # same window: token returned by the last Start
         except BaseException as e:  # noqa: BLE001
@@ -1170,6 +1351,8 @@ def main() -> None:
                 args.no_hud = not bool(cmd["hud"])
                 if state["hud"] is not None:
                     state["hud"].set_property("silent", args.no_hud)
+                if state["mpv"] and state["mpv"].zero_copy and args.no_hud:
+                    state["mpv"].set_hud("")
             filter_changed = False
             if "filter" in cmd and cmd["filter"] in filters.FILTERS and cmd["filter"] != args.filter:
                 args.filter, filter_changed = cmd["filter"], True
@@ -1181,6 +1364,9 @@ def main() -> None:
                 args.audio_offset = max(-200.0, min(500.0, float(cmd["audio_offset_ms"])))
                 if audio.sink:
                     audio.set_delay(audio_target_ms())
+            if "gpu_capture" in cmd and bool(cmd["gpu_capture"]) != args.gpu_capture:
+                args.gpu_capture = bool(cmd["gpu_capture"])
+                lsfg_changed = True  # new capture path: restart the presenter on the same window
             if "audio_sync" in cmd:
                 args.no_audio_sync = not bool(cmd["audio_sync"])
                 if args.no_audio_sync:
@@ -1194,7 +1380,11 @@ def main() -> None:
             if lsfg_changed:
                 restart_presenter()
             elif filter_changed:
-                rebuild_stream()
+                mpv = state["mpv"]
+                if mpv and mpv.zero_copy != use_zero_copy():
+                    restart_presenter()  # filters need system-memory frames (and back)
+                else:
+                    rebuild_stream()
             emit_state("settings")
         elif c == "checks":
             emit("checks", **system_checks(Gst))
@@ -1283,13 +1473,59 @@ def main() -> None:
 
     GLib.timeout_add_seconds(5, progress)
 
+    # KWin sometimes settles into sending only part of a window cast's frames:
+    # a 60 fps video arrives at exactly 30 fps, or at a steady 36-45 fps, for
+    # the whole session (seen on Plasma 6.8 with an overlay presenting; cause
+    # unknown). A fresh portal session (restore token, no dialog, 60-100 ms
+    # gap) often comes back at the full rate.
+    # - 32-47 fps matches no real video rate (24/25/30/48/50/60): retry up to 3x.
+    # - A clean 30 looks exactly like a real 30 fps video, so retry it only
+    #   once per activation, or twice if this window was already seen at ~60.
+    # Browsers dip for a second or two all the time (YouTube in Chrome: ~53
+    # fps with drops to 37), so every one of the last 4 seconds must sit in
+    # the band, within a few fps of each other, before we reconnect.
+    def half_rate_watch():
+        if not state["active"] or not state["pipe"] or state["restart_id"]:
+            return True
+        now = time.monotonic()
+        if now - state.get("stream_t0", now) < 4.5:
+            return True  # let a new stream settle (and fill the 4 s window)
+        recent = [t for t in cad.t[-500:] if now - t <= 4.0]
+        if len(recent) < 20:
+            return True  # paused / static window
+        per_second = [sum(1 for t in recent if k <= now - t < k + 1) for k in range(4)]
+        rate = sum(per_second) / 4
+        if rate > 48:
+            half_rate.update(tries=0, seen_full=True)
+            return True
+        if max(per_second) - min(per_second) > 6:
+            return True  # fluctuating: the app's own pace, not a stuck capture
+        gaps = sorted(b - a for a, b in zip(recent, recent[1:]))
+        if all(31 <= r <= 48 for r in per_second):
+            limit = 3
+        elif all(27 <= r <= 32 for r in per_second) and 0.030 <= gaps[len(gaps) // 2] <= 0.0367:
+            limit = 2 if half_rate["seen_full"] else 1
+        else:
+            return True
+        if half_rate["tries"] < limit and now - half_rate["last"] > 5:
+            half_rate["tries"] += 1
+            half_rate["last"] = now
+            print(f"[probe] capture steady at {rate:.1f} fps: reopening the window cast in case KWin "
+                  f"is dropping frames (try {half_rate['tries']}/{limit})", flush=True)
+            restart()
+        return True
+
+    GLib.timeout_add(1000, half_rate_watch)
+
     def stats_tick():
         mpv = state["mpv"]
         if state["active"] and mpv and mpv.proc:
             emit("stats", base=round(mpv.base_fps(2.0), 1), output=round(mpv.output_fps(2.0), 1),
                  capture=round(cad.recent(2.0)[1], 1), reconnects=state["restarts"],
                  audio_delay_ms=round(audio.delay_ms) if audio.sink else None, audio_streams=audio.streams,
-                 processing_ms=round(mpv.proc_ms, 1) if mpv.proc_ms is not None else None)
+                 processing_ms=round(mpv.proc_ms, 1) if mpv.proc_ms is not None else None,
+                 capture_mode="gpu" if mpv.zero_copy else "memory",
+                 gpu_capture_unavailable=not state["dmabuf_ok"])
         return True
 
     if args.ipc:
@@ -1299,7 +1535,10 @@ def main() -> None:
         mpv = state["mpv"]
         if mpv and mpv.proc:
             text = f"{mpv.base_fps():.0f} / {mpv.output_fps():.0f}"
-            mpv.hud_text = text
+            if mpv.zero_copy:
+                mpv.set_hud("" if args.no_hud else text)
+            else:
+                mpv.hud_text = text
             if state["hud"] is not None:
                 state["hud"].set_property("text", text)
         return True

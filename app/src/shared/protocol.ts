@@ -18,6 +18,7 @@ export interface Settings {
   sharpness: number; // 0 – 1
   audio_sync: boolean; // delay the app's audio by the overlay's video latency
   audio_offset_ms: number; // added to the automatic delay
+  gpu_capture: boolean; // zero-copy capture (dma-buf straight to the overlay)
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -31,6 +32,7 @@ export const DEFAULT_SETTINGS: Settings = {
   sharpness: 0.5,
   audio_sync: true,
   audio_offset_ms: 0,
+  gpu_capture: false,
 };
 
 export interface WindowInfo {
@@ -91,6 +93,10 @@ export interface StatsEvent {
   audio_streams: number;
   /** capture -> presenter processing time (ms), includes the filter */
   processing_ms: number | null;
+  /** how frames reach the overlay right now */
+  capture_mode: "gpu" | "memory";
+  /** GPU capture was requested but KWin or the GPU can't do it (this session) */
+  gpu_capture_unavailable: boolean;
 }
 
 export type BackendEvent =

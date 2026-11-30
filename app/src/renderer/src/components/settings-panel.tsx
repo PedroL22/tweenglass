@@ -165,7 +165,32 @@ function ImageSection({ b, t }: { b: BackendView; t: Strings }) {
           onCommit={(v) => b.update({ sharpness: Math.round(v * 100) / 100 })}
         />
       )}
+      <Separator />
+      <GpuCaptureRow b={b} t={t} />
     </Section>
+  );
+}
+
+function GpuCaptureRow({ b, t }: { b: BackendView; t: Strings }) {
+  const s = b.settings;
+  const withFilter = s.filter !== "off";
+  const live = b.state?.active ? b.stats : null;
+  const status = !s.gpu_capture
+    ? null
+    : withFilter
+      ? t.gpuCaptureFilterOff
+      : live?.gpu_capture_unavailable
+        ? t.gpuCaptureUnavailable
+        : live?.capture_mode === "gpu"
+          ? t.gpuCaptureActive
+          : null;
+  return (
+    <div className="space-y-1">
+      <Row title={t.gpuCapture} hint={t.gpuCaptureHint}>
+        <Switch checked={s.gpu_capture} onCheckedChange={(v) => b.update({ gpu_capture: v })} />
+      </Row>
+      {status && <p className="text-xs text-muted-foreground">{status}</p>}
+    </div>
   );
 }
 

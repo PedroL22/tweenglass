@@ -31,6 +31,7 @@ export function settingsArgs(s: Settings): string[] {
   if (s.gpu !== null) args.push("--gpu", String(s.gpu));
   args.push("--filter", s.filter, "--sharpness", String(s.sharpness), "--audio-offset", String(s.audio_offset_ms));
   if (!s.audio_sync) args.push("--no-audio-sync");
+  if (s.gpu_capture) args.push("--gpu-capture");
   return args;
 }
 
