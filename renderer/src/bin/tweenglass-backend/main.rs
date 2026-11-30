@@ -21,6 +21,8 @@ use std::collections::VecDeque;
 use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
+use zbus::zvariant::OwnedObjectPath;
 use std::time::{Duration, Instant};
 
 pub enum Event {
@@ -32,12 +34,33 @@ pub enum Event {
     RendererStats { generation: u64, stats: Value },
     RendererFormat { generation: u64, width: u32, height: u32 },
     RendererExited { generation: u64, got_stats: bool },
+    /// A window cast started on a worker thread (see App::start_cast).
+    Cast { seq: u64, result: Result<portal::Cast> },
 }
 
 const FILTERS: &[&str] = &["off", "fsr", "sgsr", "bcas", "bicubic", "sharp_bilinear", "integer", "nearest"];
 const SHARPNESS_FILTERS: &[&str] = &["fsr", "sgsr", "bcas"];
 /// Let KWin's fullscreen animation settle before reconnecting after a resize.
 const RESTART_DEBOUNCE: Duration = Duration::from_millis(600);
+/// Turning on may show KDE's window chooser (no pre-selected window): give the user time.
+const CAST_START_TIMEOUT: Duration = Duration::from_secs(60);
+/// A reconnect reuses the last window and normally takes well under a second;
+/// longer means the portal is waiting on a dialog or stuck.
+const CAST_RECONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+enum CastPurpose {
+    /// turning on, or applying settings: spawn a renderer for the cast
+    Start { quiet: bool, label: String, reason: &'static str },
+    /// a replacement stream for the running renderer (the old one resized or slowed down)
+    Reconnect { t: Instant, resized: bool },
+}
+
+/// A window cast being opened on a worker thread.
+struct PendingCast {
+    seq: u64,
+    cancel: Arc<AtomicBool>,
+    purpose: CastPurpose,
+}
 
 #[derive(Clone)]
 struct Settings {
@@ -156,6 +179,10 @@ struct App {
     pid: Option<u32>,
     t0: Instant,
     renderer: Option<renderer::Renderer>,
+    /// portal session of the stream the renderer is showing
+    session: Option<OwnedObjectPath>,
+    pending: Option<PendingCast>,
+    cast_seq: u64,
     generation: u64,
     stream_t0: Instant,
     stats: Value,
@@ -219,10 +246,105 @@ impl App {
 
     // ------------------------------------------------------------- streams
 
-    fn build(&mut self, restore_token: Option<String>) -> Result<()> {
-        let exe = self.renderer_exe.clone().ok_or_else(|| anyhow!("tweenglass-renderer not found next to the backend"))?;
-        let cast = self.portal.start_window_cast(restore_token)?;
-        eprintln!("[backend] PipeWire node {} serial {:?}", cast.node, cast.serial);
+    /// Open a window cast on a worker thread; the result arrives as Event::Cast.
+    /// The main loop never waits on the portal, so the on/off shortcut and the
+    /// UI keep working even when KDE shows a dialog or stops answering.
+    fn start_cast(&mut self, restore_token: Option<String>, purpose: CastPurpose) {
+        self.cancel_pending();
+        self.cast_seq += 1;
+        let seq = self.cast_seq;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let timeout = match purpose {
+            CastPurpose::Start { .. } => CAST_START_TIMEOUT,
+            CastPurpose::Reconnect { .. } => CAST_RECONNECT_TIMEOUT,
+        };
+        let wait = portal::Wait { cancel: cancel.clone(), timeout };
+        let (portal, tx) = (self.portal.clone(), self.tx.clone());
+        std::thread::spawn(move || {
+            let result = portal.start_window_cast(restore_token, &wait);
+            let _ = tx.send(Event::Cast { seq, result });
+        });
+        self.pending = Some(PendingCast { seq, cancel, purpose });
+    }
+
+    /// Abandon the cast being opened: its worker closes the portal request
+    /// (and any chooser dialog), and a late result is closed in on_cast.
+    fn cancel_pending(&mut self) {
+        if let Some(p) = self.pending.take() {
+            p.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn on_cast(&mut self, seq: u64, result: Result<portal::Cast>) {
+        let Some(pending) = self.pending.take_if(|p| p.seq == seq) else {
+            if let Ok(cast) = result {
+                self.portal.close(cast.session); // abandoned: turned off or replaced meanwhile
+            }
+            return;
+        };
+        match (pending.purpose, result) {
+            (CastPurpose::Start { quiet, label, reason }, Ok(cast)) => {
+                eprintln!("[backend] PipeWire node {} serial {:?}", cast.node, cast.serial);
+                if let Err(e) = self.spawn_renderer(cast) {
+                    self.start_failed(&e);
+                    return;
+                }
+                if self.audio.sink.is_none() {
+                    self.start_audio();
+                }
+                self.emit_state(Some(reason));
+                if !quiet {
+                    self.notify(&format!("TweenGlass ON — {}x", self.s.multiplier), &label, false);
+                }
+            }
+            (CastPurpose::Start { .. }, Err(e)) => self.start_failed(&e),
+            (CastPurpose::Reconnect { t, .. }, Ok(cast)) => {
+                let swapped = match self.renderer.as_ref() {
+                    Some(r) => r.swap_stream(cast.fd, cast.serial),
+                    None => Err(anyhow!("no renderer")),
+                };
+                if let Some(old) = self.session.replace(cast.session) {
+                    self.portal.close(old); // after the swap: the overlay never goes blank
+                }
+                match swapped {
+                    Ok(()) => {
+                        self.stream_t0 = Instant::now();
+                        self.stats = Value::Null;
+                        self.per_second.clear();
+                        self.size = None;
+                        eprintln!("[backend] stream reconnected in {} ms (#{})", t.elapsed().as_millis(), self.restarts);
+                    }
+                    Err(e) => {
+                        eprintln!("[backend] seamless reconnect failed ({e:#}); restarting the renderer");
+                        self.teardown_stream();
+                        let purpose = CastPurpose::Start { quiet: true, label: String::new(), reason: "reconnected" };
+                        self.start_cast(None, purpose);
+                    }
+                }
+            }
+            (CastPurpose::Reconnect { resized, .. }, Err(e)) => {
+                eprintln!("[backend] reconnect failed: {e:#}");
+                if resized {
+                    // The old stream stopped at the resize: the overlay would
+                    // show a frozen frame over the window. Get out of the way.
+                    self.deactivate("Lost the window after it resized — press the shortcut again", false);
+                }
+                // after a slow-capture retry the current stream still works: keep it
+            }
+        }
+    }
+
+    fn start_failed(&mut self, e: &anyhow::Error) {
+        self.deactivate("start failed", true);
+        emit("error", json!({"message": format!("Could not capture the window: {e:#}")}));
+        self.notify("TweenGlass: could not capture the window", &format!("{e:#}"), true);
+    }
+
+    fn spawn_renderer(&mut self, cast: portal::Cast) -> Result<()> {
+        let Some(exe) = self.renderer_exe.clone() else {
+            self.portal.close(cast.session);
+            bail!("tweenglass-renderer not found next to the backend");
+        };
         self.generation += 1;
         let opts = renderer::Options {
             filter: &self.s.filter,
@@ -231,9 +353,16 @@ impl App {
             dmabuf: self.s.gpu_capture,
             env: util::lsfg_env(self.s.multiplier, self.s.flow_scale, self.s.performance),
         };
-        let mut r = renderer::Renderer::start(&exe, cast.fd, cast.serial, opts, self.tx.clone(), self.generation)?;
+        let mut r = match renderer::Renderer::start(&exe, cast.fd, cast.serial, opts, self.tx.clone(), self.generation) {
+            Ok(r) => r,
+            Err(e) => {
+                self.portal.close(cast.session);
+                return Err(e);
+            }
+        };
         r.set_hud("");
         self.renderer = Some(r);
+        self.session = Some(cast.session);
         self.stream_t0 = Instant::now();
         self.stats = Value::Null;
         self.per_second.clear();
@@ -243,49 +372,26 @@ impl App {
 
     fn teardown_stream(&mut self) {
         self.restart_at = None;
+        self.cancel_pending();
         if let Some(r) = self.renderer.take() {
             r.stop();
         }
-        self.portal.close_session();
+        if let Some(s) = self.session.take() {
+            self.portal.close(s);
+        }
     }
 
     /// Reopen the window cast (resize, stuck stream). The new stream goes to the
     /// running renderer, so the overlay and lsfg-vk never stop; the old portal
     /// session is closed once the new one is live.
-    fn restart(&mut self) {
-        if !self.active {
+    fn restart(&mut self, resized: bool) {
+        if !self.active || self.pending.is_some() {
             return;
         }
         self.restarts += 1;
-        let t = Instant::now();
         self.restart_at = None;
-        let old = self.portal.take_session();
         // token returned by the previous Start: same window, no dialog
-        let swapped = match (self.portal.start_window_cast(None), self.renderer.as_ref()) {
-            (Ok(cast), Some(r)) => r.swap_stream(cast.fd, cast.serial),
-            (Ok(_), None) => Err(anyhow!("no renderer")),
-            (Err(e), _) => Err(e),
-        };
-        if let Some(s) = old {
-            self.portal.close(s);
-        }
-        match swapped {
-            Ok(()) => {
-                self.stream_t0 = Instant::now();
-                self.stats = Value::Null;
-                self.per_second.clear();
-                self.size = None;
-                eprintln!("[backend] stream reconnected in {} ms (#{})", t.elapsed().as_millis(), self.restarts);
-            }
-            Err(e) => {
-                eprintln!("[backend] seamless reconnect failed ({e:#}); restarting the renderer");
-                self.teardown_stream();
-                if let Err(e) = self.build(None) {
-                    eprintln!("[backend] reconnect failed: {e:#}");
-                    self.deactivate("reconnect failed", false);
-                }
-            }
-        }
+        self.start_cast(None, CastPurpose::Reconnect { t: Instant::now(), resized });
     }
 
     fn schedule_restart(&mut self) {
@@ -300,12 +406,7 @@ impl App {
             return;
         }
         self.teardown_stream();
-        if let Err(e) = self.build(None) {
-            self.deactivate("restart failed", true);
-            emit("error", json!({"message": format!("Could not restart with the new settings: {e:#}")}));
-            return;
-        }
-        self.emit_state(Some("settings applied"));
+        self.start_cast(None, CastPurpose::Start { quiet: true, label: String::new(), reason: "settings applied" });
     }
 
     fn audio_target_ms(&self) -> f64 {
@@ -337,18 +438,8 @@ impl App {
         self.t0 = Instant::now();
         self.pid = pid;
         self.half_rate = HalfRate { tries: 0, seen_full: false, last: None };
-        if let Err(e) = self.build(token) {
-            self.deactivate("start failed", true);
-            emit("error", json!({"message": format!("Could not capture the window: {e:#}")}));
-            self.notify("TweenGlass: could not capture the window", &format!("{e:#}"), true);
-            return;
-        }
-        self.start_audio();
-        self.emit_state(Some("activated"));
-        if !quiet {
-            let label = if title.is_empty() { "picked window".to_string() } else { title };
-            self.notify(&format!("TweenGlass ON — {}x", self.s.multiplier), &label, false);
-        }
+        let label = if title.is_empty() { "picked window".to_string() } else { title };
+        self.start_cast(token, CastPurpose::Start { quiet, label, reason: "activated" });
     }
 
     fn deactivate(&mut self, reason: &str, quiet: bool) {
@@ -496,6 +587,7 @@ impl App {
             Event::StdinClosed => self.quit = true,
             Event::Toggle { app_id, title, normal, pid } => self.on_toggle(app_id, title, normal, pid),
             Event::QuitShortcut => self.quit = true,
+            Event::Cast { seq, result } => self.on_cast(seq, result),
             Event::Windows(js) => {
                 let items: Value = serde_json::from_str(&js).unwrap_or_else(|_| json!([]));
                 emit("windows", json!({"items": items}));
@@ -580,7 +672,7 @@ impl App {
     /// A fresh portal session often comes back at the full rate; it goes to the
     /// running renderer, so retrying costs no visible stop. See half_rate_verdict.
     fn half_rate_watch(&mut self) {
-        if !self.active || self.renderer.is_none() || self.restart_at.is_some() {
+        if !self.active || self.renderer.is_none() || self.restart_at.is_some() || self.pending.is_some() {
             return;
         }
         if self.stream_t0.elapsed() < Duration::from_millis(4500) || self.per_second.len() < 4 {
@@ -606,7 +698,7 @@ impl App {
                 "[backend] capture steady at {rate:.1} fps: reopening the window cast in case KWin is dropping frames (try {}/{limit})",
                 self.half_rate.tries
             );
-            self.restart();
+            self.restart(false);
         }
     }
 
@@ -715,6 +807,9 @@ fn main() -> Result<()> {
         pid: None,
         t0: Instant::now(),
         renderer: None,
+        session: None,
+        pending: None,
+        cast_seq: 0,
         generation: 0,
         stream_t0: Instant::now(),
         stats: Value::Null,
@@ -766,7 +861,7 @@ fn main() -> Result<()> {
         }
         if app.restart_at.is_some_and(|t| now >= t) {
             app.restart_at = None;
-            app.restart();
+            app.restart(true);
         }
         for (i, n) in next.iter_mut().enumerate() {
             if now >= *n {

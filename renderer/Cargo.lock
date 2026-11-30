@@ -1089,7 +1089,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "ash",
+ "async-io",
  "fontdue",
+ "futures-lite",
  "libc",
  "pipewire",
  "serde",

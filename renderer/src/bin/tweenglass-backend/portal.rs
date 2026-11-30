@@ -5,8 +5,12 @@
 use crate::util;
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::HashMap;
+use futures_lite::{future, StreamExt};
 use std::os::fd::OwnedFd;
-use zbus::blocking::{Connection, Proxy};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use zbus::blocking::Connection;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, StructureBuilder, Value};
 
 const BUS: &str = "org.freedesktop.portal.Desktop";
@@ -18,13 +22,25 @@ pub struct Cast {
     pub node: u32,
     /// KWin's node serial: what pipewire should target (a node id may be reused).
     pub serial: Option<u64>,
+    /// The portal session that owns the stream; close it to end the cast.
+    pub session: OwnedObjectPath,
 }
 
+/// How long a portal request may take, and a flag that abandons it early.
+/// Abandoning closes the request, which also dismisses a chooser dialog.
+pub struct Wait {
+    pub cancel: Arc<AtomicBool>,
+    pub timeout: Duration,
+}
+
+/// Cheap to clone: window casts start on a worker thread so a portal that
+/// never answers (a chooser dialog, a stuck xdg-desktop-portal-kde) can't
+/// block the backend's main loop, and with it the on/off shortcut.
+#[derive(Clone)]
 pub struct Portal {
     conn: Connection,
     sender: String,
-    session: Option<OwnedObjectPath>,
-    counter: u32,
+    counter: Arc<AtomicU32>,
 }
 
 fn number(v: &OwnedValue) -> Option<u64> {
@@ -41,24 +57,48 @@ impl Portal {
     pub fn new(conn: Connection) -> Result<Self> {
         let unique = conn.unique_name().ok_or_else(|| anyhow!("no unique bus name"))?.to_string();
         let sender = unique.trim_start_matches(':').replace('.', "_");
-        Ok(Self { conn, sender, session: None, counter: 0 })
+        Ok(Self { conn, sender, counter: Arc::new(AtomicU32::new(0)) })
     }
 
-    fn token(&mut self) -> String {
-        self.counter += 1;
-        format!("tweenglass_{}_{}", std::process::id(), self.counter)
+    fn token(&self) -> String {
+        let n = self.counter.fetch_add(1, Ordering::Relaxed) + 1;
+        format!("tweenglass_{}_{n}", std::process::id())
     }
 
-    /// Call a portal method and wait for its Request::Response signal.
-    fn request<B>(&mut self, method: &str, body: &B, token: &str) -> Result<HashMap<String, OwnedValue>>
+    /// Call a portal method and wait for its Request::Response signal, giving
+    /// up (and closing the request) on `wait`'s timeout or cancel flag.
+    fn request<B>(&self, method: &str, body: &B, token: &str, wait: &Wait) -> Result<HashMap<String, OwnedValue>>
     where
         B: serde::Serialize + zbus::zvariant::DynamicType,
     {
         let path = format!("/org/freedesktop/portal/desktop/request/{}/{token}", self.sender);
-        let proxy = Proxy::new(&self.conn, BUS, path.as_str(), "org.freedesktop.portal.Request")?;
-        let mut responses = proxy.receive_signal("Response")?; // subscribe before calling
-        self.conn.call_method(Some(BUS), PATH, Some(IFACE), method, body).with_context(|| format!("portal {method}"))?;
-        let msg = responses.next().ok_or_else(|| anyhow!("portal {method}: no response"))?;
+        let conn = self.conn.inner().clone();
+        let deadline = Instant::now() + wait.timeout;
+        let msg = async_io::block_on(async {
+            let proxy = zbus::Proxy::new(&conn, BUS, path.as_str(), "org.freedesktop.portal.Request").await?;
+            let mut responses = proxy.receive_signal("Response").await?; // subscribe before calling
+            conn.call_method(Some(BUS), PATH, Some(IFACE), method, body).await.with_context(|| format!("portal {method}"))?;
+            loop {
+                let next = async { Some(responses.next().await) };
+                let tick = async {
+                    async_io::Timer::after(Duration::from_millis(100)).await;
+                    None
+                };
+                match future::or(next, tick).await {
+                    Some(Some(msg)) => return Ok(msg),
+                    Some(None) => bail!("portal {method}: no response"),
+                    None if wait.cancel.load(Ordering::Relaxed) => {
+                        let _ = proxy.call_method("Close", &()).await;
+                        bail!("portal {method}: cancelled");
+                    }
+                    None if Instant::now() >= deadline => {
+                        let _ = proxy.call_method("Close", &()).await; // dismisses a chooser dialog too
+                        bail!("portal {method}: no answer in {} s", wait.timeout.as_secs());
+                    }
+                    None => {}
+                }
+            }
+        })?;
         let (code, results): (u32, HashMap<String, OwnedValue>) = msg.body().deserialize()?;
         if code != 0 {
             bail!("portal {method} cancelled or failed (code {code})");
@@ -95,20 +135,28 @@ impl Portal {
         Ok(token)
     }
 
-    pub fn start_window_cast(&mut self, restore_token: Option<String>) -> Result<Cast> {
+    /// Open a window cast. Blocks until the portal answers (see `Wait`), so
+    /// call it off the main loop. On failure the half-made session is closed.
+    pub fn start_window_cast(&self, restore_token: Option<String>, wait: &Wait) -> Result<Cast> {
         let tok = self.token();
         let session_tok = self.token();
         let mut opts: HashMap<&str, Value> = HashMap::new();
         opts.insert("handle_token", Value::from(tok.as_str()));
         opts.insert("session_handle_token", Value::from(session_tok.as_str()));
-        let res = self.request("CreateSession", &(opts,), &tok)?;
+        let res = self.request("CreateSession", &(opts,), &tok, wait)?;
         let session: String = res
             .get("session_handle")
             .and_then(|v| String::try_from(v.clone()).ok())
             .ok_or_else(|| anyhow!("CreateSession: no session_handle"))?;
         let session = OwnedObjectPath::try_from(session)?;
-        self.session = Some(session.clone());
+        let started = self.select_and_start(&session, restore_token, wait);
+        if started.is_err() {
+            self.close(session);
+        }
+        started
+    }
 
+    fn select_and_start(&self, session: &OwnedObjectPath, restore_token: Option<String>, wait: &Wait) -> Result<Cast> {
         let restore = restore_token.or_else(|| std::fs::read_to_string(util::token_file()).ok().map(|s| s.trim().to_string()));
         let tok = self.token();
         let mut opts: HashMap<&str, Value> = HashMap::new();
@@ -122,12 +170,12 @@ impl Portal {
         } else {
             eprintln!("[backend] pick the window to capture in the KDE dialog...");
         }
-        self.request("SelectSources", &(&session, opts), &tok)?;
+        self.request("SelectSources", &(session, opts), &tok, wait)?;
 
         let tok = self.token();
         let mut opts: HashMap<&str, Value> = HashMap::new();
         opts.insert("handle_token", Value::from(tok.as_str()));
-        let res = self.request("Start", &(&session, "", opts), &tok)?;
+        let res = self.request("Start", &(session, "", opts), &tok, wait)?;
         if let Some(t) = res.get("restore_token").and_then(|v| String::try_from(v.clone()).ok()) {
             let _ = std::fs::create_dir_all(util::state_dir());
             let _ = std::fs::write(util::token_file(), t);
@@ -143,21 +191,10 @@ impl Portal {
 
         let reply = self
             .conn
-            .call_method(Some(BUS), PATH, Some(IFACE), "OpenPipeWireRemote", &(&session, HashMap::<&str, Value>::new()))
+            .call_method(Some(BUS), PATH, Some(IFACE), "OpenPipeWireRemote", &(session, HashMap::<&str, Value>::new()))
             .context("OpenPipeWireRemote")?;
         let fd: zbus::zvariant::OwnedFd = reply.body().deserialize()?;
-        Ok(Cast { fd: fd.into(), node, serial })
-    }
-
-    pub fn close_session(&mut self) {
-        if let Some(session) = self.session.take() {
-            self.close(session);
-        }
-    }
-
-    /// Detach the current session (to close it later, after a replacement started).
-    pub fn take_session(&mut self) -> Option<OwnedObjectPath> {
-        self.session.take()
+        Ok(Cast { fd: fd.into(), node, serial, session: session.clone() })
     }
 
     pub fn close(&self, session: OwnedObjectPath) {
