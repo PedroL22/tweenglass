@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! PipeWire window capture: negotiate BGRx/BGRA video, receive frames, and
-//! measure the cadence the same way probe.py does (delivered vs unique fps).
+//! PipeWire window capture: negotiate BGRx/BGRA video (linear dma-buf first,
+//! shared memory as the fallback), receive frames, drop repeats, and measure
+//! the cadence the same way probe.py does (delivered vs unique fps).
 
 use anyhow::{Context, Result};
 use pipewire as pw;
 use pw::{properties::properties, spa};
 use spa::pod::Pod;
-use std::cell::RefCell;
+use crate::present::Source;
+use std::cell::{Cell, RefCell};
 use std::os::fd::OwnedFd;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -16,8 +18,14 @@ const HASH_SAMPLES: usize = 4096;
 
 /// Where captured frames go (the presenter), plus its own numbers for the stats line.
 pub trait FrameSink {
-    /// A frame with new content: BGRx/BGRA, `stride` bytes per row.
-    fn frame(&self, width: u32, height: u32, stride: u32, bytes: &[u8]);
+    /// A frame with new content (BGRx/BGRA). Returns once the source buffer is
+    /// no longer needed, so it can go back to PipeWire.
+    /// Returns false when a dma-buf frame repeated the previous one.
+    fn frame(&self, width: u32, height: u32, src: Source) -> Result<bool>;
+    /// Whether the presenting GPU can import dma-bufs.
+    fn dmabuf_import(&self) -> bool;
+    /// The stream renegotiated: drop anything cached per buffer.
+    fn forget_buffers(&self);
     fn stats(&self) -> serde_json::Value;
 }
 
@@ -29,6 +37,8 @@ struct Stats {
     last_hash: Option<u64>,
     dups: u64,
     data_type: Option<String>,
+    hash_us: u64,
+    upload_errors: u64,
 }
 
 impl Stats {
@@ -60,6 +70,8 @@ impl Stats {
             "size": self.format.as_ref().map(|f| [f.0, f.1]),
             "format": self.format.as_ref().map(|f| f.2.clone()),
             "memory": self.data_type,
+            "hash_ms": self.hash_us as f64 / 1000.0,
+            "upload_errors": self.upload_errors,
         })
     }
 }
@@ -75,10 +87,24 @@ fn sample_hash(bytes: &[u8]) -> u64 {
     h
 }
 
-fn format_params() -> Vec<u8> {
+const DRM_FORMAT_MOD_LINEAR: i64 = 0;
+
+/// EnumFormat params: a linear dma-buf variant first when `dmabuf` (the
+/// presenting dGPU can't read the iGPU's tiled layouts), then plain shared
+/// memory, which KWin picks when it can't do the former.
+fn format_params(dmabuf: bool) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    if dmabuf {
+        out.push(format_param(true));
+    }
+    out.push(format_param(false));
+    out
+}
+
+fn format_param(dmabuf: bool) -> Vec<u8> {
     use pw::spa::param::format::{FormatProperties, MediaSubtype, MediaType};
     use pw::spa::param::video::VideoFormat;
-    let obj = pw::spa::pod::object!(
+    let mut obj = pw::spa::pod::object!(
         pw::spa::utils::SpaTypes::ObjectParamFormat,
         pw::spa::param::ParamType::EnumFormat,
         pw::spa::pod::property!(FormatProperties::MediaType, Id, MediaType::Video),
@@ -112,13 +138,48 @@ fn format_params() -> Vec<u8> {
             pw::spa::utils::Fraction { num: 1000, denom: 1 }
         ),
     );
-    pw::spa::pod::serialize::PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &pw::spa::pod::Value::Object(obj))
-        .expect("serialize format pod")
+    if dmabuf {
+        obj.properties.push(pw::spa::pod::Property {
+            key: FormatProperties::VideoModifier.as_raw(),
+            flags: pw::spa::pod::PropertyFlags::MANDATORY,
+            value: pw::spa::pod::Value::Long(DRM_FORMAT_MOD_LINEAR),
+        });
+    }
+    serialize(pw::spa::pod::Value::Object(obj))
+}
+
+fn serialize(value: pw::spa::pod::Value) -> Vec<u8> {
+    pw::spa::pod::serialize::PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &value)
+        .expect("serialize pod")
         .0
         .into_inner()
 }
 
-pub fn run(fd: Option<OwnedFd>, target: Option<String>, seconds: f64, sink: Option<Rc<dyn FrameSink>>) -> Result<()> {
+/// ParamBuffers asking for the buffer kind that matches the negotiated format.
+fn buffers_param(dmabuf: bool) -> Vec<u8> {
+    let types = if dmabuf {
+        1 << pw::spa::sys::SPA_DATA_DmaBuf
+    } else {
+        (1 << pw::spa::sys::SPA_DATA_MemFd) | (1 << pw::spa::sys::SPA_DATA_MemPtr)
+    };
+    serialize(pw::spa::pod::Value::Object(pw::spa::pod::Object {
+        type_: pw::spa::utils::SpaTypes::ObjectParamBuffers.as_raw(),
+        id: pw::spa::param::ParamType::Buffers.as_raw(),
+        properties: vec![pw::spa::pod::Property {
+            key: pw::spa::sys::SPA_PARAM_BUFFERS_dataType,
+            flags: pw::spa::pod::PropertyFlags::empty(),
+            value: pw::spa::pod::Value::Int(types as i32),
+        }],
+    }))
+}
+
+pub fn run(
+    fd: Option<OwnedFd>,
+    target: Option<String>,
+    seconds: f64,
+    sink: Option<Rc<dyn FrameSink>>,
+    allow_dmabuf: bool,
+) -> Result<()> {
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None).context("pipewire main loop")?;
     let context = pw::context::ContextRc::new(&mainloop, None).context("pipewire context")?;
@@ -144,10 +205,15 @@ pub fn run(fd: Option<OwnedFd>, target: Option<String>, seconds: f64, sink: Opti
     let s_param = stats.clone();
     let s_proc = stats.clone();
     let sink_proc = sink.clone();
+    let sink_param = sink.clone();
+    let use_dmabuf = allow_dmabuf && sink.as_ref().is_some_and(|s| s.dmabuf_import());
+    let dmabuf_failed = Rc::new(Cell::new(false));
+    let failed_proc = dmabuf_failed.clone();
+
     let _listener = stream
         .add_local_listener_with_user_data(())
         .state_changed(|_, _, old, new| eprintln!("[renderer] stream state {old:?} -> {new:?}"))
-        .param_changed(move |_, _, id, param| {
+        .param_changed(move |stream, _, id, param| {
             let Some(param) = param else { return };
             if id != pw::spa::param::ParamType::Format.as_raw() {
                 return;
@@ -156,14 +222,26 @@ pub fn run(fd: Option<OwnedFd>, target: Option<String>, seconds: f64, sink: Opti
             if info.parse(param).is_ok() {
                 let size = info.size();
                 let fmt = format!("{:?}", info.format());
+                let dmabuf = info.flags().bits() & pw::spa::sys::SPA_VIDEO_FLAG_MODIFIER != 0;
                 eprintln!(
-                    "[renderer] format {fmt} {}x{} max-framerate {}/{}",
+                    "[renderer] format {fmt} {}x{} max-framerate {}/{} {}",
                     size.width,
                     size.height,
                     info.max_framerate().num,
-                    info.max_framerate().denom
+                    info.max_framerate().denom,
+                    if dmabuf { format!("dma-buf modifier {:#x}", info.modifier()) } else { "shared memory".into() }
                 );
                 s_param.borrow_mut().format = Some((size.width, size.height, fmt));
+                // New buffers are coming: forget the old ones' imports.
+                if let Some(sink) = &sink_param {
+                    sink.forget_buffers();
+                }
+                let buffers = buffers_param(dmabuf);
+                if let Some(pod) = Pod::from_bytes(&buffers) {
+                    if let Err(e) = stream.update_params(&mut [pod]) {
+                        eprintln!("[renderer] buffer params: {e}");
+                    }
+                }
             }
         })
         .process(move |stream, _| {
@@ -176,37 +254,71 @@ pub fn run(fd: Option<OwnedFd>, target: Option<String>, seconds: f64, sink: Opti
             let size = d.chunk().size() as usize;
             let chunk_stride = d.chunk().stride();
             st.arrivals.push(now);
-            if let Some(bytes) = d.data() {
-                let len = size.min(bytes.len());
-                if len == 0 {
-                    return; // metadata-only buffer (e.g. cursor update)
-                }
-                let h = sample_hash(&bytes[..len]);
-                let dup = st.last_hash == Some(h);
-                if dup {
+            let Some((w, hgt, _)) = st.format.as_ref().map(|f| (f.0, f.1, ())) else { return };
+            let stride = match chunk_stride {
+                s if s > 0 => s as u32,
+                _ => w * 4,
+            };
+            let is_dmabuf = d.type_() == pw::spa::buffer::DataType::DmaBuf;
+            let offset = d.chunk().offset();
+            let fd = d.fd();
+            if size == 0 && !is_dmabuf {
+                return; // metadata-only buffer (e.g. cursor update)
+            }
+            // Duplicates (same content, e.g. cursor/UI damage) never reach the
+            // presenter: lsfg-vk would "interpolate" between identical frames.
+            // Shared memory is hashed here; dma-buf frames are sampled by the
+            // GPU during the upload (CPU reads of a dma-buf cost ~9 ms).
+            let t_hash = Instant::now();
+            if !is_dmabuf {
+                let hash = d.data().map(|b| sample_hash(&b[..size.min(b.len())]));
+                st.hash_us = t_hash.elapsed().as_micros() as u64;
+                if hash.is_some() && st.last_hash == hash {
                     st.dups += 1;
-                } else {
-                    st.unique.push(now);
+                    return;
                 }
-                st.last_hash = Some(h);
-                // Only new content goes to the presenter: lsfg-vk would otherwise
-                // "interpolate" between two identical frames.
-                if let (false, Some(sink), Some((w, hgt, _))) = (dup, sink_proc.as_ref(), st.format.as_ref()) {
-                    let (w, hgt) = (*w, *hgt);
-                    let stride = match chunk_stride {
-                        s if s > 0 => s as u32,
-                        _ => w * 4,
-                    };
-                    drop(st);
-                    sink.frame(w, hgt, stride, &bytes[..len]);
+                st.last_hash = hash;
+            }
+            let Some(sink) = sink_proc.as_ref() else {
+                st.unique.push(now);
+                return;
+            };
+            drop(st);
+            let result = if is_dmabuf {
+                sink.frame(w, hgt, Source::DmaBuf { fd, offset, stride })
+            } else {
+                match d.data() {
+                    Some(bytes) => sink.frame(w, hgt, Source::Shm { bytes: &bytes[..size.min(bytes.len())], stride }),
+                    None => Ok(true),
+                }
+            };
+            let mut st = s_proc.borrow_mut();
+            match &result {
+                Ok(true) => st.unique.push(now),
+                Ok(false) => st.dups += 1,
+                Err(_) => {}
+            }
+            drop(st);
+            if let Err(e) = result {
+                s_proc.borrow_mut().upload_errors += 1;
+                if is_dmabuf && !failed_proc.get() {
+                    // The GPU can't take KWin's buffers: renegotiate shared memory.
+                    failed_proc.set(true);
+                    eprintln!("[renderer] dma-buf frame failed ({e:#}); switching to shared memory");
+                    let shm = format_param(false);
+                    if let Some(pod) = Pod::from_bytes(&shm) {
+                        let _ = stream.update_params(&mut [pod]);
+                    }
+                } else {
+                    eprintln!("[renderer] frame upload failed: {e:#}");
                 }
             }
         })
         .register()
         .context("register stream listener")?;
 
-    let values = format_params();
-    let mut params = [Pod::from_bytes(&values).context("format pod")?];
+    let values = format_params(use_dmabuf);
+    let mut params: Vec<&Pod> = values.iter().map(|v| Pod::from_bytes(v).context("format pod")).collect::<Result<_>>()?;
     stream
         .connect(
             spa::utils::Direction::Input,

@@ -4,17 +4,22 @@
 //! the user's lsfg-vk implicit layer hooks our swapchain and interpolates
 //! between the frames we present.
 //!
-//! Frames reach the GPU through `FrameSlots`: the capture thread copies each
-//! frame straight into one of a few HOST_COHERENT staging buffers (coherent by
-//! Vulkan's guarantee — a plain dma-buf of system memory is not, see
-//! overlay.py's cache_flusher), and the presenter thread uploads the newest one
-//! and presents. We present only when a new frame arrives (or on resize): every
-//! present is a base frame for lsfg-vk.
+//! Frame path. The capture thread uploads each new frame into a device-local
+//! slot image and only then returns the PipeWire buffer:
+//! * dma-buf (zero copy on the CPU): KWin's linear buffer is imported as a
+//!   VkBuffer and copied on the GPU (~1 ms), so we never pin one of KWin's few
+//!   buffers while it is on screen (that starved the cast in phase 0);
+//! * shared memory: memcpy into a HOST_COHERENT staging buffer (coherent by
+//!   Vulkan's guarantee — a raw dma-buf of system memory is not, see
+//!   overlay.py's cache_flusher), then a GPU copy.
+//! The presenter thread blits the newest slot, letterboxed, into the swapchain
+//! and presents only when a new frame arrives (or on resize): every present is
+//! a base frame for lsfg-vk.
 
 use anyhow::{anyhow, bail, Context, Result};
 use ash::vk;
 use std::ffi::{c_void, CStr};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -25,28 +30,42 @@ use wayland_protocols::wp::fractional_scale::v1::client::{wp_fractional_scale_ma
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
-const SLOTS: usize = 3;
+const SLOTS: usize = 4;
 const SRC_FORMAT: vk::Format = vk::Format::B8G8R8A8_UNORM;
+/// Imported dma-bufs kept alive for reuse (KWin cycles through a handful).
+const IMPORT_CACHE: usize = 8;
+/// 4-byte samples the GPU copies out of each dma-buf frame for duplicate
+/// detection. Reading the dma-buf on the CPU needs DMA_BUF_IOCTL_SYNC, which
+/// costs ~9 ms per 1440p frame; this costs nothing measurable.
+const DEDUPE_SAMPLES: usize = 4096;
 
 // ---------------------------------------------------------------------------
-// GPU context shared by both threads (Vulkan allows allocating from any thread)
+// GPU context shared by both threads
 
 pub struct Gpu {
-    _entry: ash::Entry,
+    entry: ash::Entry,
     instance: ash::Instance,
     pdev: vk::PhysicalDevice,
     pub name: String,
     device: ash::Device,
     queue: vk::Queue,
+    /// vkQueueSubmit/vkQueuePresentKHR need external synchronisation: the
+    /// capture thread uploads while the presenter presents.
+    queue_lock: Mutex<()>,
     queue_family: u32,
     mem_props: vk::PhysicalDeviceMemoryProperties,
+    ext_fd: Option<ash::khr::external_memory_fd::Device>,
 }
 
 impl Gpu {
     fn memory_type(&self, bits: u32, want: vk::MemoryPropertyFlags) -> Result<u32> {
         (0..self.mem_props.memory_type_count)
             .find(|&i| bits & (1 << i) != 0 && self.mem_props.memory_types[i as usize].property_flags.contains(want))
-            .ok_or_else(|| anyhow!("no memory type with {want:?}"))
+            .ok_or_else(|| anyhow!("no memory type with {want:?} in {bits:#b}"))
+    }
+
+    pub fn dmabuf_import(&self) -> bool {
+        self.ext_fd.is_some()
     }
 }
 
@@ -60,6 +79,84 @@ impl Drop for Gpu {
     }
 }
 
+fn barrier(
+    gpu: &Gpu,
+    cmd: vk::CommandBuffer,
+    image: vk::Image,
+    from: vk::ImageLayout,
+    to: vk::ImageLayout,
+    src_access: vk::AccessFlags,
+    dst_access: vk::AccessFlags,
+) {
+    let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
+    let b = vk::ImageMemoryBarrier::default()
+        .old_layout(from)
+        .new_layout(to)
+        .src_access_mask(src_access)
+        .dst_access_mask(dst_access)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(range);
+    unsafe {
+        gpu.device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &[b],
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Slot images and the upload side (capture thread)
+
+/// Device-local copy of one captured frame.
+struct SlotImage {
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    width: u32,
+    height: u32,
+    initialized: bool,
+}
+
+impl SlotImage {
+    fn new(gpu: &Gpu, width: u32, height: u32) -> Result<Self> {
+        unsafe {
+            let image = gpu.device.create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(SRC_FORMAT)
+                    .extent(vk::Extent3D { width, height, depth: 1 })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::SAMPLED)
+                    .initial_layout(vk::ImageLayout::UNDEFINED),
+                None,
+            )?;
+            let req = gpu.device.get_image_memory_requirements(image);
+            let ty = gpu.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+            let memory = gpu
+                .device
+                .allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty), None)?;
+            gpu.device.bind_image_memory(image, memory, 0)?;
+            Ok(Self { image, memory, width, height, initialized: false })
+        }
+    }
+
+    fn destroy(self, gpu: &Gpu) {
+        unsafe {
+            gpu.device.destroy_image(self.image, None);
+            gpu.device.free_memory(self.memory, None);
+        }
+    }
+}
+
 /// A persistently mapped HOST_COHERENT transfer-source buffer.
 struct Staging {
     buffer: vk::Buffer,
@@ -68,15 +165,10 @@ struct Staging {
     size: usize,
 }
 
-unsafe impl Send for Staging {}
-
 impl Staging {
-    fn new(gpu: &Gpu, size: usize) -> Result<Self> {
+    fn new(gpu: &Gpu, size: usize, usage: vk::BufferUsageFlags) -> Result<Self> {
         unsafe {
-            let buffer = gpu.device.create_buffer(
-                &vk::BufferCreateInfo::default().size(size as u64).usage(vk::BufferUsageFlags::TRANSFER_SRC),
-                None,
-            )?;
+            let buffer = gpu.device.create_buffer(&vk::BufferCreateInfo::default().size(size as u64).usage(usage), None)?;
             let req = gpu.device.get_buffer_memory_requirements(buffer);
             let ty = gpu.memory_type(
                 req.memory_type_bits,
@@ -100,21 +192,101 @@ impl Staging {
     }
 }
 
+/// A dma-buf imported as a VkBuffer (linear layout), keyed by its inode.
+struct Import {
+    key: (u64, u64),
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    size: u64,
+}
+
+impl Import {
+    fn new(gpu: &Gpu, fd: RawFd, key: (u64, u64)) -> Result<Self> {
+        let ext = gpu.ext_fd.as_ref().ok_or_else(|| anyhow!("dma-buf import not supported by {}", gpu.name))?;
+        let size = unsafe { libc::lseek(fd, 0, libc::SEEK_END) };
+        if size <= 0 {
+            bail!("can't size the dma-buf");
+        }
+        let size = size as u64;
+        unsafe {
+            let mut ext_info =
+                vk::ExternalMemoryBufferCreateInfo::default().handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+            let buffer = gpu.device.create_buffer(
+                &vk::BufferCreateInfo::default().size(size).usage(vk::BufferUsageFlags::TRANSFER_SRC).push_next(&mut ext_info),
+                None,
+            )?;
+            let mut fd_props = vk::MemoryFdPropertiesKHR::default();
+            ext.get_memory_fd_properties(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT, fd, &mut fd_props)
+                .context("vkGetMemoryFdPropertiesKHR")?;
+            let req = gpu.device.get_buffer_memory_requirements(buffer);
+            let bits = req.memory_type_bits & fd_props.memory_type_bits;
+            let ty = gpu.memory_type(bits, vk::MemoryPropertyFlags::empty())?;
+            // Vulkan takes ownership of the fd on success: give it a duplicate.
+            let dup = libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0);
+            if dup < 0 {
+                gpu.device.destroy_buffer(buffer, None);
+                bail!("dup dma-buf fd");
+            }
+            let mut import =
+                vk::ImportMemoryFdInfoKHR::default().handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT).fd(dup);
+            let memory = match gpu.device.allocate_memory(
+                &vk::MemoryAllocateInfo::default().allocation_size(size.max(req.size)).memory_type_index(ty).push_next(&mut import),
+                None,
+            ) {
+                Ok(m) => m,
+                Err(e) => {
+                    libc::close(dup);
+                    gpu.device.destroy_buffer(buffer, None);
+                    return Err(anyhow!("import dma-buf: {e}"));
+                }
+            };
+            gpu.device.bind_buffer_memory(buffer, memory, 0)?;
+            Ok(Self { key, buffer, memory, size })
+        }
+    }
+
+    fn destroy(self, gpu: &Gpu) {
+        unsafe {
+            gpu.device.destroy_buffer(self.buffer, None);
+            gpu.device.free_memory(self.memory, None);
+        }
+    }
+}
+
+struct Uploader {
+    pool: vk::CommandPool,
+    cmd: vk::CommandBuffer,
+    fence: vk::Fence,
+    staging: Option<Staging>,
+    readback: Staging, // DEDUPE_SAMPLES x 4 bytes copied out of dma-buf frames
+    imports: Vec<Import>, // most recently used last
+    last_dmabuf_hash: Option<u64>,
+}
+
+// The raw pointers inside (mapped staging) are only touched by the thread that
+// holds the Uploader's mutex.
+unsafe impl Send for Uploader {}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SlotState {
     Free,
     Writing,
     Ready,
+    /// Being drawn by the presenter right now.
     InFlight,
+    /// On screen: kept to redraw after a resize, freed when a newer frame is shown.
+    Shown,
 }
 
 struct Slot {
-    staging: Option<Staging>,
+    image: Option<SlotImage>,
     state: SlotState,
-    width: u32,
-    height: u32,
-    stride: u32,
     seq: u64,
+}
+
+pub enum Source<'a> {
+    Shm { bytes: &'a [u8], stride: u32 },
+    DmaBuf { fd: RawFd, offset: u32, stride: u32 },
 }
 
 /// Hand-off between the capture thread (writer) and the presenter (reader).
@@ -122,20 +294,56 @@ pub struct FrameSlots {
     gpu: Arc<Gpu>,
     slots: Mutex<Vec<Slot>>,
     ready: Condvar,
+    uploader: Mutex<Uploader>,
     seq: AtomicU64,
     pub replaced: AtomicU64,
     pub dropped: AtomicU64,
+    pub upload_us: AtomicU64,
+    pub sync_us: AtomicU64,
     quit: AtomicBool,
 }
 
 impl FrameSlots {
-    /// Copy one BGRx/BGRA frame into a free staging buffer and mark it ready,
-    /// replacing an older ready frame that was never presented.
-    pub fn write_frame(&self, width: u32, height: u32, stride: u32, bytes: &[u8]) {
-        let need = stride as usize * height as usize;
-        if bytes.len() < need {
-            return;
-        }
+    fn new(gpu: Arc<Gpu>) -> Result<Self> {
+        let uploader = unsafe {
+            let pool = gpu.device.create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(gpu.queue_family)
+                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )?;
+            let cmd = gpu
+                .device
+                .allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1))?[0];
+            let fence = gpu.device.create_fence(&vk::FenceCreateInfo::default(), None)?;
+            let readback = Staging::new(&gpu, DEDUPE_SAMPLES * 4, vk::BufferUsageFlags::TRANSFER_DST)?;
+            Uploader { pool, cmd, fence, staging: None, readback, imports: Vec::new(), last_dmabuf_hash: None }
+        };
+        Ok(Self {
+            slots: Mutex::new((0..SLOTS).map(|_| Slot { image: None, state: SlotState::Free, seq: 0 }).collect()),
+            ready: Condvar::new(),
+            uploader: Mutex::new(uploader),
+            seq: AtomicU64::new(0),
+            replaced: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            upload_us: AtomicU64::new(0),
+            sync_us: AtomicU64::new(0),
+            quit: AtomicBool::new(false),
+            gpu,
+        })
+    }
+
+    pub fn dmabuf_import(&self) -> bool {
+        self.gpu.dmabuf_import()
+    }
+
+    /// Upload one BGRx/BGRA frame into a free slot and mark it ready (newest
+    /// wins). Returns once the GPU copy has finished, so the caller may hand the
+    /// source buffer back to PipeWire right away. Returns false when a dma-buf
+    /// frame turned out to repeat the previous one (the caller already dedupes
+    /// shared-memory frames on the CPU, where reading is cheap).
+    pub fn upload(&self, width: u32, height: u32, src: Source) -> Result<bool> {
+        let t0 = Instant::now();
         let idx = {
             let mut slots = self.slots.lock().unwrap();
             let pick = slots
@@ -144,7 +352,7 @@ impl FrameSlots {
                 .or_else(|| slots.iter().position(|s| s.state == SlotState::Ready));
             let Some(i) = pick else {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
-                return; // all busy: the GPU is behind, skip this frame
+                return Ok(true); // every slot busy: the presenter is behind, skip this frame
             };
             if slots[i].state == SlotState::Ready {
                 self.replaced.fetch_add(1, Ordering::Relaxed);
@@ -152,38 +360,145 @@ impl FrameSlots {
             slots[i].state = SlotState::Writing;
             i
         };
-        // Outside the lock: (re)allocate if needed and copy.
-        let mut staging = self.slots.lock().unwrap()[idx].staging.take();
-        if staging.as_ref().map_or(true, |s| s.size < need) {
-            if let Some(old) = staging.take() {
-                old.destroy(&self.gpu);
-            }
-            match Staging::new(&self.gpu, need) {
-                Ok(s) => staging = Some(s),
-                Err(e) => {
-                    eprintln!("[renderer] staging allocation failed: {e:#}");
-                    self.slots.lock().unwrap()[idx].state = SlotState::Free;
-                    return;
-                }
-            }
-        }
-        let st = staging.as_ref().unwrap();
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), st.ptr, need) };
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut image = self.slots.lock().unwrap()[idx].image.take();
+        let result = self.upload_into(&mut image, width, height, src);
         let mut slots = self.slots.lock().unwrap();
-        // An older ready frame is now stale: free it (newest wins).
-        for s in slots.iter_mut() {
-            if s.state == SlotState::Ready {
-                s.state = SlotState::Free;
-                self.replaced.fetch_add(1, Ordering::Relaxed);
+        slots[idx].image = image;
+        let fresh = match result {
+            Ok(fresh) => fresh,
+            Err(e) => {
+                slots[idx].state = SlotState::Free;
+                return Err(e);
             }
+        };
+        if !fresh {
+            slots[idx].state = SlotState::Free; // same content as the last frame
+            return Ok(false);
         }
-        let s = &mut slots[idx];
-        s.staging = staging;
-        s.state = SlotState::Ready;
-        (s.width, s.height, s.stride, s.seq) = (width, height, stride, seq);
+        for s in slots.iter_mut().filter(|s| s.state == SlotState::Ready) {
+            s.state = SlotState::Free; // an older frame nobody presented yet
+            self.replaced.fetch_add(1, Ordering::Relaxed);
+        }
+        slots[idx].state = SlotState::Ready;
+        slots[idx].seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
         drop(slots);
         self.ready.notify_one();
+        self.upload_us.store(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+        Ok(true)
+    }
+
+    fn upload_into(&self, image: &mut Option<SlotImage>, width: u32, height: u32, src: Source) -> Result<bool> {
+        let is_dmabuf = matches!(src, Source::DmaBuf { .. });
+        let gpu = &*self.gpu;
+        if image.as_ref().map_or(true, |i| (i.width, i.height) != (width, height)) {
+            if let Some(old) = image.take() {
+                old.destroy(gpu); // slot is Writing: nothing else uses it
+            }
+            *image = Some(SlotImage::new(gpu, width, height)?);
+        }
+        let img = image.as_mut().unwrap();
+        let mut up = self.uploader.lock().unwrap();
+        let (buffer, offset, stride) = match src {
+            Source::Shm { bytes, stride } => {
+                let need = stride as usize * height as usize;
+                if bytes.len() < need {
+                    bail!("short frame: {} < {need}", bytes.len());
+                }
+                if up.staging.as_ref().map_or(true, |s| s.size < need) {
+                    if let Some(old) = up.staging.take() {
+                        old.destroy(gpu);
+                    }
+                    up.staging = Some(Staging::new(gpu, need, vk::BufferUsageFlags::TRANSFER_SRC)?);
+                }
+                let st = up.staging.as_ref().unwrap();
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), st.ptr, need) };
+                (st.buffer, 0u64, stride)
+            }
+            Source::DmaBuf { fd, offset, stride } => {
+                // KWin hands the buffer over as soon as its render is *queued*
+                // on the iGPU; completion is an implicit fence in the dma-buf,
+                // which a Vulkan import on another GPU does not wait for (we
+                // copied half-rendered frames: torn images, false "new" frames).
+                // POLLIN on a dma-buf waits for its pending writes.
+                let t_sync = Instant::now();
+                let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+                if unsafe { libc::poll(&mut pfd, 1, 100) } == 0 {
+                    eprintln!("[renderer] dma-buf still busy after 100 ms; copying anyway");
+                }
+                self.sync_us.store(t_sync.elapsed().as_micros() as u64, Ordering::Relaxed);
+                let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+                if unsafe { libc::fstat(fd, &mut stat) } != 0 {
+                    bail!("fstat dma-buf");
+                }
+                let key = (stat.st_dev, stat.st_ino);
+                let pos = up.imports.iter().position(|i| i.key == key);
+                let import = match pos {
+                    Some(p) => up.imports.remove(p),
+                    None => Import::new(gpu, fd, key)?,
+                };
+                if (offset as u64 + stride as u64 * height as u64) > import.size {
+                    let size = import.size;
+                    import.destroy(gpu);
+                    bail!("dma-buf too small ({size} bytes) for {width}x{height} stride {stride}");
+                }
+                let buffer = import.buffer;
+                up.imports.push(import);
+                if up.imports.len() > IMPORT_CACHE {
+                    let old = up.imports.remove(0);
+                    old.destroy(gpu);
+                }
+                (buffer, offset as u64, stride)
+            }
+        };
+        unsafe {
+            let d = &gpu.device;
+            d.reset_command_buffer(up.cmd, vk::CommandBufferResetFlags::empty())?;
+            d.begin_command_buffer(up.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+            let from = if img.initialized { vk::ImageLayout::TRANSFER_SRC_OPTIMAL } else { vk::ImageLayout::UNDEFINED };
+            barrier(gpu, up.cmd, img.image, from, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::AccessFlags::TRANSFER_READ, vk::AccessFlags::TRANSFER_WRITE);
+            let region = vk::BufferImageCopy::default()
+                .buffer_offset(offset)
+                .buffer_row_length(stride / 4)
+                .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
+                .image_extent(vk::Extent3D { width, height, depth: 1 });
+            d.cmd_copy_buffer_to_image(up.cmd, buffer, img.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
+            if is_dmabuf {
+                // Sample the frame for duplicate detection while we're at it.
+                let len = stride as u64 * height as u64;
+                let step = (len / DEDUPE_SAMPLES as u64) & !3;
+                let regions: Vec<vk::BufferCopy> = (0..DEDUPE_SAMPLES as u64)
+                    .map(|k| vk::BufferCopy { src_offset: offset + k * step, dst_offset: k * 4, size: 4 })
+                    .collect();
+                d.cmd_copy_buffer(up.cmd, buffer, up.readback.buffer, &regions);
+            }
+            barrier(gpu, up.cmd, img.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::TRANSFER_READ);
+            d.end_command_buffer(up.cmd)?;
+            let cmds = [up.cmd];
+            {
+                let _q = gpu.queue_lock.lock().unwrap();
+                d.queue_submit(gpu.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], up.fence)?;
+            }
+            d.wait_for_fences(&[up.fence], true, u64::MAX)?;
+            d.reset_fences(&[up.fence])?;
+        }
+        img.initialized = true;
+        if !is_dmabuf {
+            return Ok(true);
+        }
+        // The fence wait made the GPU's writes to the HOST_COHERENT readback visible.
+        let samples = unsafe { std::slice::from_raw_parts(up.readback.ptr, DEDUPE_SAMPLES * 4) };
+        let h = samples.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3));
+        let fresh = up.last_dmabuf_hash != Some(h);
+        up.last_dmabuf_hash = Some(h);
+        Ok(fresh)
+    }
+
+    /// Drop cached dma-buf imports (the stream renegotiated: new buffers).
+    pub fn forget_imports(&self) {
+        let mut up = self.uploader.lock().unwrap();
+        for i in up.imports.drain(..) {
+            i.destroy(&self.gpu);
+        }
     }
 
     pub fn stop(&self) {
@@ -194,11 +509,27 @@ impl FrameSlots {
 
 impl Drop for FrameSlots {
     fn drop(&mut self) {
-        let mut slots = self.slots.lock().unwrap();
-        for s in slots.iter_mut() {
-            if let Some(st) = s.staging.take() {
-                st.destroy(&self.gpu);
+        let gpu = self.gpu.clone();
+        unsafe {
+            let _ = gpu.device.device_wait_idle();
+        }
+        for s in self.slots.get_mut().unwrap().iter_mut() {
+            if let Some(img) = s.image.take() {
+                img.destroy(&gpu);
             }
+        }
+        let up = self.uploader.get_mut().unwrap();
+        if let Some(st) = up.staging.take() {
+            st.destroy(&gpu);
+        }
+        for i in up.imports.drain(..) {
+            i.destroy(&gpu);
+        }
+        let rb = std::mem::replace(&mut up.readback, Staging { buffer: vk::Buffer::null(), memory: vk::DeviceMemory::null(), ptr: std::ptr::null_mut(), size: 0 });
+        rb.destroy(&gpu);
+        unsafe {
+            gpu.device.destroy_fence(up.fence, None);
+            gpu.device.destroy_command_pool(up.pool, None);
         }
     }
 }
@@ -283,10 +614,7 @@ fn create_gpu(display: *mut c_void, surface_ptr: *mut c_void, gpu_index: Option<
             .context("create Vulkan instance")?;
         let wl_surface_fn = ash::khr::wayland_surface::Instance::new(&entry, &instance);
         let surface = wl_surface_fn
-            .create_wayland_surface(
-                &vk::WaylandSurfaceCreateInfoKHR::default().display(display).surface(surface_ptr),
-                None,
-            )
+            .create_wayland_surface(&vk::WaylandSurfaceCreateInfoKHR::default().display(display).surface(surface_ptr), None)
             .context("create Wayland Vulkan surface")?;
         let surface_fn = ash::khr::surface::Instance::new(&entry, &instance);
 
@@ -295,10 +623,7 @@ fn create_gpu(display: *mut c_void, surface_ptr: *mut c_void, gpu_index: Option<
         let idx = match gpu_index {
             Some(i) if i < pdevs.len() => i,
             Some(i) => bail!("--gpu {i}: only {} Vulkan devices", pdevs.len()),
-            None => props
-                .iter()
-                .position(|p| p.device_type == vk::PhysicalDeviceType::DISCRETE_GPU)
-                .unwrap_or(0),
+            None => props.iter().position(|p| p.device_type == vk::PhysicalDeviceType::DISCRETE_GPU).unwrap_or(0),
         };
         let pdev = pdevs[idx];
         let name = CStr::from_ptr(props[idx].device_name.as_ptr()).to_string_lossy().into_owned();
@@ -311,15 +636,31 @@ fn create_gpu(display: *mut c_void, surface_ptr: *mut c_void, gpu_index: Option<
                     && surface_fn.get_physical_device_surface_support(pdev, i as u32, surface).unwrap_or(false)
             })
             .ok_or_else(|| anyhow!("{name}: no graphics queue can present to this surface"))? as u32;
+
+        let available: Vec<String> = instance
+            .enumerate_device_extension_properties(pdev)?
+            .iter()
+            .map(|e| CStr::from_ptr(e.extension_name.as_ptr()).to_string_lossy().into_owned())
+            .collect();
+        let has = |n: &CStr| available.iter().any(|a| a.as_str() == n.to_str().unwrap());
+        let dmabuf = has(ash::khr::external_memory_fd::NAME) && has(ash::ext::external_memory_dma_buf::NAME);
+        let mut dexts = vec![ash::khr::swapchain::NAME.as_ptr()];
+        if dmabuf {
+            dexts.push(ash::khr::external_memory_fd::NAME.as_ptr());
+            dexts.push(ash::ext::external_memory_dma_buf::NAME.as_ptr());
+        }
         let prio = [1.0f32];
         let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio)];
-        let dexts = [ash::khr::swapchain::NAME.as_ptr()];
         let device = instance
             .create_device(pdev, &vk::DeviceCreateInfo::default().queue_create_infos(&qinfo).enabled_extension_names(&dexts), None)
             .context("create Vulkan device")?;
         let queue = device.get_device_queue(qf, 0);
         let mem_props = instance.get_physical_device_memory_properties(pdev);
-        Ok((Gpu { _entry: entry, instance, pdev, name, device, queue, queue_family: qf, mem_props }, surface))
+        let ext_fd = dmabuf.then(|| ash::khr::external_memory_fd::Device::new(&instance, &device));
+        Ok((
+            Gpu { entry, instance, pdev, name, device, queue, queue_lock: Mutex::new(()), queue_family: qf, mem_props, ext_fd },
+            surface,
+        ))
     }
 }
 
@@ -383,10 +724,9 @@ fn create_swapchain(
             .map(|_| gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None))
             .collect::<Result<Vec<_>, _>>()?;
         eprintln!(
-            "[renderer] swapchain {}x{} {:?} x{} images (format {:?})",
+            "[renderer] swapchain {}x{} FIFO x{} images (format {:?})",
             extent.width,
             extent.height,
-            vk::PresentModeKHR::FIFO,
             images.len(),
             format.format
         );
@@ -402,84 +742,6 @@ impl Swapchain {
             }
             self.loader.destroy_swapchain(self.handle, None);
         }
-    }
-}
-
-/// Device-local copy of the latest source frame (kept to redraw on resize).
-struct SourceImage {
-    image: vk::Image,
-    memory: vk::DeviceMemory,
-    width: u32,
-    height: u32,
-    initialized: bool,
-}
-
-impl SourceImage {
-    fn new(gpu: &Gpu, width: u32, height: u32) -> Result<Self> {
-        unsafe {
-            let image = gpu.device.create_image(
-                &vk::ImageCreateInfo::default()
-                    .image_type(vk::ImageType::TYPE_2D)
-                    .format(SRC_FORMAT)
-                    .extent(vk::Extent3D { width, height, depth: 1 })
-                    .mip_levels(1)
-                    .array_layers(1)
-                    .samples(vk::SampleCountFlags::TYPE_1)
-                    .tiling(vk::ImageTiling::OPTIMAL)
-                    .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::SAMPLED)
-                    .initial_layout(vk::ImageLayout::UNDEFINED),
-                None,
-            )?;
-            let req = gpu.device.get_image_memory_requirements(image);
-            let ty = gpu.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
-            let memory = gpu
-                .device
-                .allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty), None)?;
-            gpu.device.bind_image_memory(image, memory, 0)?;
-            Ok(Self { image, memory, width, height, initialized: false })
-        }
-    }
-
-    fn destroy(self, gpu: &Gpu) {
-        unsafe {
-            gpu.device.destroy_image(self.image, None);
-            gpu.device.free_memory(self.memory, None);
-        }
-    }
-}
-
-fn barrier(
-    gpu: &Gpu,
-    cmd: vk::CommandBuffer,
-    image: vk::Image,
-    from: vk::ImageLayout,
-    to: vk::ImageLayout,
-    src_access: vk::AccessFlags,
-    dst_access: vk::AccessFlags,
-) {
-    let range = vk::ImageSubresourceRange::default()
-        .aspect_mask(vk::ImageAspectFlags::COLOR)
-        .level_count(1)
-        .layer_count(1);
-    let b = vk::ImageMemoryBarrier::default()
-        .old_layout(from)
-        .new_layout(to)
-        .src_access_mask(src_access)
-        .dst_access_mask(dst_access)
-        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-        .image(image)
-        .subresource_range(range);
-    unsafe {
-        gpu.device.cmd_pipeline_barrier(
-            cmd,
-            vk::PipelineStageFlags::ALL_COMMANDS,
-            vk::PipelineStageFlags::ALL_COMMANDS,
-            vk::DependencyFlags::empty(),
-            &[],
-            &[],
-            &[b],
-        );
     }
 }
 
@@ -499,7 +761,7 @@ pub fn letterbox(src: (u32, u32), dst: (u32, u32)) -> (i32, i32, i32, i32) {
 
 pub struct PresenterStats {
     pub presents: AtomicU64,
-    pub present_ms_x1000: AtomicU64, // last present+submit duration in µs
+    pub present_us: AtomicU64, // last record+submit+present duration
 }
 
 pub struct Presenter {
@@ -509,19 +771,19 @@ pub struct Presenter {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+type Ready = Result<(Arc<FrameSlots>, Arc<PresenterStats>, String)>;
+
 impl Presenter {
     /// Create the overlay and the Vulkan device, then run the present loop on
     /// its own thread. Returns once the GPU is ready to receive frames.
     pub fn start(gpu_index: Option<usize>) -> Result<Self> {
-        let (tx, rx) = std::sync::mpsc::channel::<Result<(Arc<FrameSlots>, Arc<PresenterStats>, String)>>();
-        let thread = std::thread::Builder::new()
-            .name("presenter".into())
-            .spawn(move || {
-                if let Err(e) = presenter_main(gpu_index, &tx) {
-                    let _ = tx.send(Err(anyhow!("{e:#}")));
-                    eprintln!("[renderer] presenter stopped: {e:#}");
-                }
-            })?;
+        let (tx, rx) = std::sync::mpsc::channel::<Ready>();
+        let thread = std::thread::Builder::new().name("presenter".into()).spawn(move || {
+            if let Err(e) = presenter_main(gpu_index, &tx) {
+                let _ = tx.send(Err(anyhow!("{e:#}")));
+                eprintln!("[renderer] presenter stopped: {e:#}");
+            }
+        })?;
         let (slots, stats, gpu_name) = rx.recv().context("presenter thread died during setup")??;
         Ok(Self { slots, stats, gpu_name, thread: Some(thread) })
     }
@@ -535,8 +797,6 @@ impl Drop for Presenter {
         }
     }
 }
-
-type Ready = Result<(Arc<FrameSlots>, Arc<PresenterStats>, String)>;
 
 fn presenter_main(gpu_index: Option<usize>, ready_tx: &std::sync::mpsc::Sender<Ready>) -> Result<()> {
     // --- Wayland surface
@@ -573,23 +833,11 @@ fn presenter_main(gpu_index: Option<usize>, ready_tx: &std::sync::mpsc::Sender<R
     let surface_ptr = surface.id().as_ptr() as *mut c_void;
     let (gpu, vk_surface) = create_gpu(display_ptr, surface_ptr, gpu_index)?;
     let gpu = Arc::new(gpu);
-    eprintln!("[renderer] presenting on {}", gpu.name);
-    let surface_fn = ash::khr::surface::Instance::new(&gpu._entry, &gpu.instance);
+    eprintln!("[renderer] presenting on {} (dma-buf import: {})", gpu.name, gpu.dmabuf_import());
+    let surface_fn = ash::khr::surface::Instance::new(&gpu.entry, &gpu.instance);
 
-    let slots = Arc::new(FrameSlots {
-        gpu: gpu.clone(),
-        slots: Mutex::new(
-            (0..SLOTS)
-                .map(|_| Slot { staging: None, state: SlotState::Free, width: 0, height: 0, stride: 0, seq: 0 })
-                .collect(),
-        ),
-        ready: Condvar::new(),
-        seq: AtomicU64::new(0),
-        replaced: AtomicU64::new(0),
-        dropped: AtomicU64::new(0),
-        quit: AtomicBool::new(false),
-    });
-    let stats = Arc::new(PresenterStats { presents: AtomicU64::new(0), present_ms_x1000: AtomicU64::new(0) });
+    let slots = Arc::new(FrameSlots::new(gpu.clone())?);
+    let stats = Arc::new(PresenterStats { presents: AtomicU64::new(0), present_us: AtomicU64::new(0) });
 
     let device = &gpu.device;
     let (pool, cmd, fence, acquired) = unsafe {
@@ -599,9 +847,7 @@ fn presenter_main(gpu_index: Option<usize>, ready_tx: &std::sync::mpsc::Sender<R
                 .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
             None,
         )?;
-        let cmd = device.allocate_command_buffers(
-            &vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1),
-        )?[0];
+        let cmd = device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1))?[0];
         let fence = device.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None)?;
         let acquired = device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?;
         (pool, cmd, fence, acquired)
@@ -610,7 +856,6 @@ fn presenter_main(gpu_index: Option<usize>, ready_tx: &std::sync::mpsc::Sender<R
     let _ = ready_tx.send(Ok((slots.clone(), stats.clone(), gpu.name.clone())));
 
     let mut swapchain: Option<Swapchain> = None;
-    let mut source: Option<SourceImage> = None;
     let mut need_redraw = false;
     let wl_fd = conn.backend().poll_fd().as_raw_fd();
 
@@ -643,36 +888,49 @@ fn presenter_main(gpu_index: Option<usize>, ready_tx: &std::sync::mpsc::Sender<R
                 need_redraw = true;
             }
 
-            // Wait (briefly, to keep Wayland serviced) for a new frame.
-            let ready = {
+            // Wait (briefly, to keep Wayland serviced) for a new frame; on a
+            // pure redraw use the frame already on screen.
+            let (draw, is_new) = {
                 let mut guard = slots.slots.lock().unwrap();
                 if !guard.iter().any(|s| s.state == SlotState::Ready) && !need_redraw {
                     guard = slots.ready.wait_timeout(guard, Duration::from_millis(4)).unwrap().0;
                 }
-                let idx = guard
+                let newest = guard
                     .iter()
                     .enumerate()
                     .filter(|(_, s)| s.state == SlotState::Ready)
                     .max_by_key(|(_, s)| s.seq)
                     .map(|(i, _)| i);
-                if let Some(i) = idx {
-                    guard[i].state = SlotState::InFlight;
+                match newest {
+                    Some(i) => {
+                        guard[i].state = SlotState::InFlight;
+                        (Some(i), true)
+                    }
+                    None if need_redraw => (guard.iter().position(|s| s.state == SlotState::Shown), false),
+                    None => (None, false),
                 }
-                idx.map(|i| (i, guard[i].width, guard[i].height, guard[i].stride, guard[i].staging.as_ref().unwrap().buffer))
             };
-            if ready.is_none() && !need_redraw {
+            if draw.is_none() && !need_redraw {
                 continue;
             }
             let Some(sc) = swapchain.as_ref() else { continue };
 
             let t0 = Instant::now();
+            // The slot's image stays valid while it is InFlight/Shown (the
+            // uploader only writes Free/Ready slots).
+            let src = draw.and_then(|i| {
+                let g = slots.slots.lock().unwrap();
+                g[i].image.as_ref().map(|im| (im.image, im.width, im.height))
+            });
             unsafe {
                 device.wait_for_fences(&[fence], true, u64::MAX)?;
                 let (image_index, _) = match sc.loader.acquire_next_image(sc.handle, u64::MAX, acquired, vk::Fence::null()) {
                     Ok(v) => v,
                     Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                         wl.changed = true;
-                        release_inflight(&slots);
+                        if is_new {
+                            finish_frame(&slots, draw, true);
+                        }
                         continue;
                     }
                     Err(e) => return Err(e.into()),
@@ -681,41 +939,21 @@ fn presenter_main(gpu_index: Option<usize>, ready_tx: &std::sync::mpsc::Sender<R
                 device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
                 device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
 
-                // Upload the new frame into the source image.
-                if let Some((_, w, h, stride, buffer)) = ready {
-                    if source.as_ref().map_or(true, |s| (s.width, s.height) != (w, h)) {
-                        device.device_wait_idle()?;
-                        if let Some(old) = source.take() {
-                            old.destroy(&gpu);
-                        }
-                        source = Some(SourceImage::new(&gpu, w, h)?);
-                    }
-                    let src = source.as_mut().unwrap();
-                    let from = if src.initialized { vk::ImageLayout::TRANSFER_SRC_OPTIMAL } else { vk::ImageLayout::UNDEFINED };
-                    barrier(&gpu, cmd, src.image, from, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::AccessFlags::TRANSFER_READ, vk::AccessFlags::TRANSFER_WRITE);
-                    let region = vk::BufferImageCopy::default()
-                        .buffer_row_length(stride / 4)
-                        .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
-                        .image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
-                    device.cmd_copy_buffer_to_image(cmd, buffer, src.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
-                    barrier(&gpu, cmd, src.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::TRANSFER_READ);
-                    src.initialized = true;
-                }
-
-                // Draw: black, then the source letterboxed into the swapchain image.
                 let dst = sc.images[image_index as usize];
                 barrier(&gpu, cmd, dst, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE);
                 let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
                 device.cmd_clear_color_image(cmd, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] }, &[range]);
-                if let Some(src) = source.as_ref().filter(|s| s.initialized) {
-                    let (x0, y0, x1, y1) = letterbox((src.width, src.height), (sc.extent.width, sc.extent.height));
+                if let Some((image, w, h)) = src {
+                    // Make the uploader's (earlier, other-thread) copy visible to this blit.
+                    barrier(&gpu, cmd, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::TRANSFER_READ);
+                    let (x0, y0, x1, y1) = letterbox((w, h), (sc.extent.width, sc.extent.height));
                     let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
                     let blit = vk::ImageBlit::default()
                         .src_subresource(layers)
-                        .src_offsets([vk::Offset3D { x: 0, y: 0, z: 0 }, vk::Offset3D { x: src.width as i32, y: src.height as i32, z: 1 }])
+                        .src_offsets([vk::Offset3D { x: 0, y: 0, z: 0 }, vk::Offset3D { x: w as i32, y: h as i32, z: 1 }])
                         .dst_subresource(layers)
                         .dst_offsets([vk::Offset3D { x: x0, y: y0, z: 0 }, vk::Offset3D { x: x1, y: y1, z: 1 }]);
-                    device.cmd_blit_image(cmd, src.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[blit], vk::Filter::LINEAR);
+                    device.cmd_blit_image(cmd, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[blit], vk::Filter::LINEAR);
                 }
                 barrier(&gpu, cmd, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::empty());
                 device.end_command_buffer(cmd)?;
@@ -724,28 +962,31 @@ fn presenter_main(gpu_index: Option<usize>, ready_tx: &std::sync::mpsc::Sender<R
                 let stages = [vk::PipelineStageFlags::TRANSFER];
                 let cmds = [cmd];
                 let signals = [sc.present_done[image_index as usize]];
-                device.queue_submit(
-                    gpu.queue,
-                    &[vk::SubmitInfo::default().wait_semaphores(&waits).wait_dst_stage_mask(&stages).command_buffers(&cmds).signal_semaphores(&signals)],
-                    fence,
-                )?;
                 let swapchains = [sc.handle];
                 let indices = [image_index];
-                match sc.loader.queue_present(
-                    gpu.queue,
-                    &vk::PresentInfoKHR::default().wait_semaphores(&signals).swapchains(&swapchains).image_indices(&indices),
-                ) {
+                let present = {
+                    let _q = gpu.queue_lock.lock().unwrap();
+                    device.queue_submit(
+                        gpu.queue,
+                        &[vk::SubmitInfo::default().wait_semaphores(&waits).wait_dst_stage_mask(&stages).command_buffers(&cmds).signal_semaphores(&signals)],
+                        fence,
+                    )?;
+                    sc.loader.queue_present(gpu.queue, &vk::PresentInfoKHR::default().wait_semaphores(&signals).swapchains(&swapchains).image_indices(&indices))
+                };
+                match present {
                     Ok(false) => {}
                     Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => wl.changed = true,
                     Err(e) => return Err(e.into()),
                 }
-                // The upload has finished once the fence signals: free the staging slot.
+                // Once our blit is done the slot may be overwritten again.
                 device.wait_for_fences(&[fence], true, u64::MAX)?;
             }
-            release_inflight(&slots);
+            if is_new {
+                finish_frame(&slots, draw, false);
+            }
             need_redraw = false;
             stats.presents.fetch_add(1, Ordering::Relaxed);
-            stats.present_ms_x1000.store(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+            stats.present_us.store(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
     })();
 
@@ -753,9 +994,6 @@ fn presenter_main(gpu_index: Option<usize>, ready_tx: &std::sync::mpsc::Sender<R
         let _ = device.device_wait_idle();
         if let Some(sc) = swapchain.take() {
             sc.destroy(&gpu);
-        }
-        if let Some(src) = source.take() {
-            src.destroy(&gpu);
         }
         device.destroy_semaphore(acquired, None);
         device.destroy_fence(fence, None);
@@ -768,10 +1006,14 @@ fn presenter_main(gpu_index: Option<usize>, ready_tx: &std::sync::mpsc::Sender<R
     result
 }
 
-fn release_inflight(slots: &FrameSlots) {
-    let mut guard = slots.slots.lock().unwrap();
-    for s in guard.iter_mut() {
-        if s.state == SlotState::InFlight {
+/// The presenter is done with slot `drawn`: it becomes the one on screen (or
+/// goes back to Free if the present was abandoned); the previous one is freed.
+fn finish_frame(slots: &FrameSlots, drawn: Option<usize>, abandoned: bool) {
+    let mut g = slots.slots.lock().unwrap();
+    for (i, s) in g.iter_mut().enumerate() {
+        if Some(i) == drawn {
+            s.state = if abandoned { SlotState::Free } else { SlotState::Shown };
+        } else if s.state == SlotState::Shown && !abandoned {
             s.state = SlotState::Free;
         }
     }
