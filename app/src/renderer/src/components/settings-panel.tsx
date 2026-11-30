@@ -320,6 +320,10 @@ function FrameGenSection({ b, t }: { b: BackendView; t: Strings }) {
               ))}
             </SelectContent>
           </Select>
+          {/* measured: lsfg-vk on the Intel iGPU at 1440p ran at ~2-3 fps (and starved the capture) */}
+          {s.gpu !== null && gpus.some((g) => g.discrete) && gpus.find((g) => g.index === s.gpu)?.discrete === false && (
+            <p className="text-xs leading-snug text-warning">{t.gpuIntegratedWarning}</p>
+          )}
         </div>
         <Separator />
         <div className="space-y-1">
