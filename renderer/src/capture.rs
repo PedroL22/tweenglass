@@ -11,6 +11,8 @@ use crate::present::Source;
 use std::cell::{Cell, RefCell};
 use std::os::fd::OwnedFd;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Bytes hashed per frame to spot duplicates (cursor/UI damage with no new content).
@@ -21,7 +23,7 @@ pub trait FrameSink {
     /// A frame with new content (BGRx/BGRA). Returns once the source buffer is
     /// no longer needed, so it can go back to PipeWire.
     /// Returns false when a dma-buf frame repeated the previous one.
-    fn frame(&self, width: u32, height: u32, src: Source) -> Result<bool>;
+    fn frame(&self, width: u32, height: u32, src: Source, arrived: Instant) -> Result<bool>;
     /// Whether the presenting GPU can import dma-bufs.
     fn dmabuf_import(&self) -> bool;
     /// The stream renegotiated: drop anything cached per buffer.
@@ -60,8 +62,10 @@ impl Stats {
         };
         keep(&mut self.arrivals);
         keep(&mut self.unique);
+        let last_second = recent.iter().filter(|t| now.duration_since(**t) <= Duration::from_secs(1)).count();
         serde_json::json!({
             "type": "stats",
+            "capture_1s": last_second,
             "capture": recent.len() as f64 / 2.0,
             "unique": unique.len() as f64 / 2.0,
             "interval_ms_median": pct(0.5),
@@ -179,6 +183,7 @@ pub fn run(
     seconds: f64,
     sink: Option<Rc<dyn FrameSink>>,
     allow_dmabuf: bool,
+    quit: Arc<AtomicBool>,
 ) -> Result<()> {
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None).context("pipewire main loop")?;
@@ -232,6 +237,7 @@ pub fn run(
                     if dmabuf { format!("dma-buf modifier {:#x}", info.modifier()) } else { "shared memory".into() }
                 );
                 s_param.borrow_mut().format = Some((size.width, size.height, fmt));
+                println!("{}", serde_json::json!({"type": "format", "width": size.width, "height": size.height, "dmabuf": dmabuf}));
                 // New buffers are coming: forget the old ones' imports.
                 if let Some(sink) = &sink_param {
                     sink.forget_buffers();
@@ -285,10 +291,10 @@ pub fn run(
             };
             drop(st);
             let result = if is_dmabuf {
-                sink.frame(w, hgt, Source::DmaBuf { fd, offset, stride })
+                sink.frame(w, hgt, Source::DmaBuf { fd, offset, stride }, now)
             } else {
                 match d.data() {
-                    Some(bytes) => sink.frame(w, hgt, Source::Shm { bytes: &bytes[..size.min(bytes.len())], stride }),
+                    Some(bytes) => sink.frame(w, hgt, Source::Shm { bytes: &bytes[..size.min(bytes.len())], stride }, now),
                     None => Ok(true),
                 }
             };
@@ -328,12 +334,22 @@ pub fn run(
         )
         .context("connect stream")?;
 
-    // Report once a second; quit after --seconds if given.
+    // Every 100 ms: honour a quit request; once a second: report. Quit after
+    // --seconds if given.
     let started = Instant::now();
     let ml = mainloop.clone();
     let s_tick = stats.clone();
     let sink_tick = sink.clone();
+    let ticks = Cell::new(0u32);
     let timer = mainloop.loop_().add_timer(move |_| {
+        if quit.load(Ordering::Relaxed) {
+            ml.quit();
+            return;
+        }
+        ticks.set(ticks.get() + 1);
+        if ticks.get() % 10 != 0 {
+            return;
+        }
         let mut line = s_tick.borrow_mut().report();
         if let (Some(sink), Some(obj)) = (sink_tick.as_ref(), line.as_object_mut()) {
             if let Some(extra) = sink.stats().as_object() {
@@ -346,7 +362,7 @@ pub fn run(
         }
     });
     timer
-        .update_timer(Some(Duration::from_secs(1)), Some(Duration::from_secs(1)))
+        .update_timer(Some(Duration::from_millis(100)), Some(Duration::from_millis(100)))
         .into_sync_result()
         .context("arm stats timer")?;
 

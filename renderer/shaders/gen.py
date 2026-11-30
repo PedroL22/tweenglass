@@ -38,6 +38,26 @@ void main() {
 """
 
 
+# HUD: a textured quad (rect in pixels via push constants), alpha-blended over the frame.
+HUD_VERTEX = """#version 450
+layout(push_constant) uniform Rect { vec2 origin; vec2 size; vec2 target; };
+layout(location = 0) out vec2 v_texcoord;
+void main() {
+    vec2 uv = vec2(gl_VertexIndex & 1, (gl_VertexIndex >> 1) & 1);  // triangle strip: 4 vertices
+    v_texcoord = uv;
+    vec2 px = origin + uv * size;
+    gl_Position = vec4(px / target * 2.0 - 1.0, 0.0, 1.0);
+}
+"""
+
+HUD_FRAGMENT = """#version 450
+layout(location = 0) in vec2 v_texcoord;
+layout(location = 0) out vec4 o_color;
+layout(set = 0, binding = 0) uniform sampler2D tex;  // premultiplied RGBA
+void main() { o_color = texture(tex, v_texcoord); }
+"""
+
+
 def vulkanize(src: str) -> str:
     return HEADER + src.replace("texture2D(", "texture(").replace("gl_FragColor", "o_color")
 
@@ -50,6 +70,8 @@ def compile_glsl(name: str, text: str, stage: str) -> None:
 
 def main() -> None:
     compile_glsl("fullscreen", VERTEX, "vert")
+    compile_glsl("hud", HUD_VERTEX, "vert")
+    compile_glsl("hud", HUD_FRAGMENT, "frag")
     for fid in filters.FILTERS:
         if fid == "off":
             continue  # plain blit, no shader

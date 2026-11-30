@@ -17,6 +17,7 @@
 //! a base frame for lsfg-vk.
 
 use crate::filter::{self, FilterChain};
+use crate::hud::Hud;
 use anyhow::{anyhow, bail, Context, Result};
 use ash::vk;
 use std::ffi::{c_void, CStr};
@@ -286,6 +287,7 @@ struct Slot {
     image: Option<SlotImage>,
     state: SlotState,
     seq: u64,
+    arrived: Option<Instant>, // when the capture received this frame
 }
 
 pub enum Source<'a> {
@@ -324,7 +326,7 @@ impl FrameSlots {
             Uploader { pool, cmd, fence, staging: None, readback, imports: Vec::new(), last_dmabuf_hash: None }
         };
         Ok(Self {
-            slots: Mutex::new((0..SLOTS).map(|_| Slot { image: None, state: SlotState::Free, seq: 0 }).collect()),
+            slots: Mutex::new((0..SLOTS).map(|_| Slot { image: None, state: SlotState::Free, seq: 0, arrived: None }).collect()),
             ready: Condvar::new(),
             uploader: Mutex::new(uploader),
             seq: AtomicU64::new(0),
@@ -346,7 +348,7 @@ impl FrameSlots {
     /// source buffer back to PipeWire right away. Returns false when a dma-buf
     /// frame turned out to repeat the previous one (the caller already dedupes
     /// shared-memory frames on the CPU, where reading is cheap).
-    pub fn upload(&self, width: u32, height: u32, src: Source) -> Result<bool> {
+    pub fn upload(&self, width: u32, height: u32, src: Source, arrived: Instant) -> Result<bool> {
         let t0 = Instant::now();
         let idx = {
             let mut slots = self.slots.lock().unwrap();
@@ -384,6 +386,7 @@ impl FrameSlots {
             self.replaced.fetch_add(1, Ordering::Relaxed);
         }
         slots[idx].state = SlotState::Ready;
+        slots[idx].arrived = Some(arrived);
         slots[idx].seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
         drop(slots);
         self.ready.notify_one();
@@ -781,6 +784,11 @@ pub struct PresenterStats {
     pub filter: Mutex<(String, f32)>,
     pub filter_changed: AtomicBool,
     pub filter_error: Mutex<Option<String>>,
+    /// fps counter text ("" hides it)
+    pub hud: Mutex<String>,
+    pub hud_changed: AtomicBool,
+    /// EMA of capture arrival -> present (µs): the video delay audio sync compensates
+    pub latency_us: AtomicU64,
 }
 
 pub struct Presenter {
@@ -808,8 +816,14 @@ impl Presenter {
     }
 }
 
-impl Presenter {
-    /// Switch the scaling filter (applied on the next frame).
+/// Thread-safe handle to change what the presenter draws.
+#[derive(Clone)]
+pub struct Control {
+    stats: Arc<PresenterStats>,
+    slots: Arc<FrameSlots>,
+}
+
+impl Control {
     pub fn set_filter(&self, name: &str, sharpness: f32) -> Result<()> {
         if !filter::FILTERS.contains(&name) {
             bail!("unknown filter {name:?} (one of {})", filter::FILTERS.join(", "));
@@ -818,6 +832,26 @@ impl Presenter {
         self.stats.filter_changed.store(true, Ordering::Relaxed);
         self.slots.ready.notify_all();
         Ok(())
+    }
+
+    pub fn set_hud(&self, text: &str) {
+        let mut h = self.stats.hud.lock().unwrap();
+        if *h != text {
+            *h = text.to_string();
+            self.stats.hud_changed.store(true, Ordering::Relaxed);
+            self.slots.ready.notify_all();
+        }
+    }
+}
+
+impl Presenter {
+    pub fn control(&self) -> Control {
+        Control { stats: self.stats.clone(), slots: self.slots.clone() }
+    }
+
+    /// Switch the scaling filter (applied on the next frame).
+    pub fn set_filter(&self, name: &str, sharpness: f32) -> Result<()> {
+        self.control().set_filter(name, sharpness)
     }
 }
 
@@ -875,6 +909,9 @@ fn presenter_main(gpu_index: Option<usize>, ready_tx: &std::sync::mpsc::Sender<R
         filter: Mutex::new(("off".into(), 0.5)),
         filter_changed: AtomicBool::new(false),
         filter_error: Mutex::new(None),
+        hud: Mutex::new(String::new()),
+        hud_changed: AtomicBool::new(false),
+        latency_us: AtomicU64::new(0),
     });
 
     let device = &gpu.device;
@@ -895,6 +932,10 @@ fn presenter_main(gpu_index: Option<usize>, ready_tx: &std::sync::mpsc::Sender<R
 
     let mut swapchain: Option<Swapchain> = None;
     let mut chain: Option<FilterChain> = None;
+    let mut hud: Option<Hud> = None;
+    let mut hud_disabled = false;
+    let mut hud_pending = false;
+    let mut last_present = Instant::now();
     let mut sharpness = 0.5f32;
     let mut need_redraw = false;
     let wl_fd = conn.backend().poll_fd().as_raw_fd();
@@ -948,6 +989,32 @@ fn presenter_main(gpu_index: Option<usize>, ready_tx: &std::sync::mpsc::Sender<R
                 need_redraw = true;
             }
 
+            if stats.hud_changed.swap(false, Ordering::Relaxed) {
+                if let Some(sc) = swapchain.as_ref() {
+                    if hud.is_none() && !hud_disabled {
+                        match Hud::new(device, sc.format) {
+                            Ok(h) => hud = Some(h),
+                            Err(e) => {
+                                hud_disabled = true;
+                                eprintln!("[renderer] fps counter disabled: {e:#}");
+                            }
+                        }
+                    }
+                }
+                if let Some(h) = hud.as_mut() {
+                    h.set_text(&stats.hud.lock().unwrap().clone());
+                    hud_pending = true;
+                } else if !hud_disabled {
+                    stats.hud_changed.store(true, Ordering::Relaxed); // retry once there is a swapchain
+                }
+            }
+            // A new counter value rides along with the next frame. Presenting
+            // just for it while the video plays would hand lsfg-vk a repeated
+            // base frame (a stutter twice a second), so only when it's paused.
+            if hud_pending && last_present.elapsed() > Duration::from_millis(150) {
+                need_redraw = true;
+            }
+
             // Wait (briefly, to keep Wayland serviced) for a new frame; on a
             // pure redraw use the frame already on screen.
             let (draw, is_new) = {
@@ -978,10 +1045,12 @@ fn presenter_main(gpu_index: Option<usize>, ready_tx: &std::sync::mpsc::Sender<R
             let t0 = Instant::now();
             // The slot's image stays valid while it is InFlight/Shown (the
             // uploader only writes Free/Ready slots).
-            let src = draw.and_then(|i| {
-                let g = slots.slots.lock().unwrap();
-                g[i].image.as_ref().map(|im| (im.image, im.view, im.width, im.height))
-            });
+            let (src, arrived) = draw
+                .map(|i| {
+                    let g = slots.slots.lock().unwrap();
+                    (g[i].image.as_ref().map(|im| (im.image, im.view, im.width, im.height)), g[i].arrived)
+                })
+                .unwrap_or((None, None));
             unsafe {
                 device.wait_for_fences(&[fence], true, u64::MAX)?;
                 let (image_index, _) = match sc.loader.acquire_next_image(sc.handle, u64::MAX, acquired, vk::Fence::null()) {
@@ -1004,7 +1073,6 @@ fn presenter_main(gpu_index: Option<usize>, ready_tx: &std::sync::mpsc::Sender<R
                     // Filter passes: sample the slot image, draw into the swapchain image.
                     barrier(&gpu, cmd, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::SHADER_READ);
                     ch.record(&gpu.mem_props, cmd, view, (w, h), dst, sc.views[image_index as usize], sc.extent, sharpness)?;
-                    barrier(&gpu, cmd, dst, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR, vk::AccessFlags::COLOR_ATTACHMENT_WRITE, vk::AccessFlags::empty());
                     // Back to the layout the uploader expects.
                     barrier(&gpu, cmd, image, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::AccessFlags::SHADER_READ, vk::AccessFlags::TRANSFER_READ);
                 } else {
@@ -1023,8 +1091,14 @@ fn presenter_main(gpu_index: Option<usize>, ready_tx: &std::sync::mpsc::Sender<R
                         .dst_offsets([vk::Offset3D { x: x0, y: y0, z: 0 }, vk::Offset3D { x: x1, y: y1, z: 1 }]);
                     device.cmd_blit_image(cmd, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[blit], vk::Filter::LINEAR);
                 }
-                barrier(&gpu, cmd, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::empty());
+                barrier(&gpu, cmd, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::COLOR_ATTACHMENT_WRITE);
                 }
+                // dst is in COLOR_ATTACHMENT_OPTIMAL on both paths: counter, then present.
+                if let Some(h) = hud.as_mut() {
+                    h.record(&gpu.mem_props, cmd, sc.views[image_index as usize], sc.extent)?;
+                }
+                hud_pending = false;
+                barrier(&gpu, cmd, dst, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR, vk::AccessFlags::COLOR_ATTACHMENT_WRITE, vk::AccessFlags::empty());
                 device.end_command_buffer(cmd)?;
 
                 let waits = [acquired];
@@ -1052,7 +1126,14 @@ fn presenter_main(gpu_index: Option<usize>, ready_tx: &std::sync::mpsc::Sender<R
             }
             if is_new {
                 finish_frame(&slots, draw, false);
+                if let Some(a) = arrived {
+                    let us = a.elapsed().as_micros() as u64;
+                    let old = stats.latency_us.load(Ordering::Relaxed);
+                    let ema = if old == 0 { us } else { (old * 9 + us) / 10 };
+                    stats.latency_us.store(ema, Ordering::Relaxed);
+                }
             }
+            last_present = Instant::now();
             need_redraw = false;
             stats.presents.fetch_add(1, Ordering::Relaxed);
             stats.present_us.store(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -1062,6 +1143,7 @@ fn presenter_main(gpu_index: Option<usize>, ready_tx: &std::sync::mpsc::Sender<R
     unsafe {
         let _ = device.device_wait_idle();
         drop(chain.take());
+        drop(hud.take());
         if let Some(sc) = swapchain.take() {
             sc.destroy(&gpu);
         }
