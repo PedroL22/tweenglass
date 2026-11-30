@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Spawns and supervises the capture backend (Python, JSON over stdio).
+// Spawns and supervises the capture backend (JSON lines over stdio): the Rust
+// tweenglass-backend when it's built, else the Python one (tools/phase0/probe.py).
 
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -9,8 +10,15 @@ import type { BackendCommand, BackendEvent, Settings } from "../shared/protocol"
 
 export function backendScript(appPath: string): string {
   if (process.env.TWEENGLASS_BACKEND) return process.env.TWEENGLASS_BACKEND;
-  // Development layout: <repo>/app (this Electron app) and <repo>/tools/phase0.
+  // Development layout: <repo>/app (this Electron app), <repo>/renderer and <repo>/tools/phase0.
+  const rust = resolve(appPath, "..", "renderer", "target", "release", "tweenglass-backend");
+  if (existsSync(rust)) return rust;
   return resolve(appPath, "..", "tools", "phase0", "probe.py");
+}
+
+/** Python scripts run with the system Python; anything else is an executable. */
+function command(script: string, args: string[]): [string, string[]] {
+  return script.endsWith(".py") ? [pythonExe(), [script, ...args]] : [script, args];
 }
 
 function pythonExe(): string {
@@ -55,9 +63,9 @@ export class Backend {
   start(): void {
     if (this.alive) return;
     this.stopping = false;
-    const args = [this.script, "--ipc", ...settingsArgs(this.getSettings())];
-    this.log(`spawn ${pythonExe()} ${args.join(" ")}`);
-    const proc = spawn(pythonExe(), args, {
+    const [exe, args] = command(this.script, ["--ipc", ...settingsArgs(this.getSettings())]);
+    this.log(`spawn ${exe} ${args.join(" ")}`);
+    const proc = spawn(exe, args, {
       cwd: join(this.script, ".."),
       env: { ...process.env, PYTHONUNBUFFERED: "1" },
       stdio: ["pipe", "pipe", "pipe"],

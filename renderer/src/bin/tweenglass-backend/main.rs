@@ -1,0 +1,740 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! TweenGlass backend: the orchestrator the UI talks to (it replaces
+//! tools/phase0/probe.py). Same command line and JSON-lines protocol:
+//! events on stdout (hello, ready, state, stats, windows, checks, error),
+//! commands on stdin (list_windows, activate, deactivate, set, checks, state,
+//! quit). Logs on stderr.
+//!
+//! It owns the portal session, the KWin shortcut/window scripts and A/V sync,
+//! and runs one tweenglass-renderer per window cast (capture, filters, overlay).
+
+mod audio;
+mod checks;
+mod kwin;
+mod portal;
+mod renderer;
+mod util;
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::io::{BufRead, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
+
+pub enum Event {
+    Command(Value),
+    StdinClosed,
+    Toggle { app_id: String, title: String, normal: bool, pid: Option<u32> },
+    QuitShortcut,
+    Windows(String),
+    RendererStats { generation: u64, stats: Value },
+    RendererFormat { generation: u64, width: u32, height: u32 },
+    RendererExited { generation: u64, got_stats: bool },
+}
+
+const FILTERS: &[&str] = &["off", "fsr", "sgsr", "bcas", "bicubic", "sharp_bilinear", "integer", "nearest"];
+const SHARPNESS_FILTERS: &[&str] = &["fsr", "sgsr", "bcas"];
+/// Let KWin's fullscreen animation settle before reconnecting after a resize.
+const RESTART_DEBOUNCE: Duration = Duration::from_millis(600);
+
+#[derive(Clone)]
+struct Settings {
+    ipc: bool,
+    multiplier: u32,
+    flow_scale: f64,
+    performance: bool,
+    no_hud: bool,
+    gpu: Option<u32>,
+    toggle_keys: String,
+    stop_keys: String,
+    filter: String,
+    sharpness: f64,
+    audio_offset: f64,
+    no_audio_sync: bool,
+    gpu_capture: bool,
+    now: bool,
+    seconds: f64,
+}
+
+fn parse_args() -> Result<Settings> {
+    let mut s = Settings {
+        ipc: false,
+        multiplier: 2,
+        flow_scale: 1.0,
+        performance: false,
+        no_hud: false,
+        gpu: None,
+        toggle_keys: "Ctrl+Alt+S".into(),
+        stop_keys: "Meta+Alt+Q".into(),
+        filter: "off".into(),
+        sharpness: 0.5,
+        audio_offset: 0.0,
+        no_audio_sync: false,
+        gpu_capture: false,
+        now: false,
+        seconds: 0.0,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        let mut v = || it.next().ok_or_else(|| anyhow!("{a} needs a value"));
+        match a.as_str() {
+            "--ipc" => s.ipc = true,
+            "--multiplier" => s.multiplier = v()?.parse::<u32>()?.clamp(2, 4),
+            "--flow-scale" => s.flow_scale = v()?.parse::<f64>()?.clamp(0.25, 1.0),
+            "--performance" => s.performance = true,
+            "--no-hud" => s.no_hud = true,
+            "--gpu" => s.gpu = Some(v()?.parse()?),
+            "--toggle-keys" => s.toggle_keys = v()?,
+            "--stop-keys" => s.stop_keys = v()?,
+            "--filter" => {
+                let f = v()?;
+                if !FILTERS.contains(&f.as_str()) {
+                    bail!("unknown filter {f}");
+                }
+                s.filter = f;
+            }
+            "--sharpness" => s.sharpness = v()?.parse::<f64>()?.clamp(0.0, 1.0),
+            "--audio-offset" => s.audio_offset = v()?.parse()?,
+            "--no-audio-sync" => s.no_audio_sync = true,
+            "--gpu-capture" => s.gpu_capture = true,
+            "--now" => s.now = true,
+            "--seconds" => s.seconds = v()?.parse()?,
+            "--forget" => {
+                let _ = std::fs::remove_file(util::token_file());
+            }
+            "--renderer" => {
+                v()?; // accepted for compatibility with probe.py: this backend always uses the Rust renderer
+            }
+            "-h" | "--help" => {
+                eprintln!(
+                    "usage: tweenglass-backend [--ipc] [--multiplier 2-4] [--flow-scale 0.25-1] [--performance] [--no-hud]\n  \
+                     [--gpu N] [--toggle-keys K] [--stop-keys K] [--filter NAME] [--sharpness 0-1] [--audio-offset MS]\n  \
+                     [--no-audio-sync] [--gpu-capture] [--now] [--seconds N] [--forget]"
+                );
+                std::process::exit(0);
+            }
+            other => bail!("unknown argument {other:?}"),
+        }
+    }
+    Ok(s)
+}
+
+fn emit(kind: &str, data: Value) {
+    let mut obj = json!({"type": kind});
+    if let (Some(o), Some(d)) = (obj.as_object_mut(), data.as_object()) {
+        o.extend(d.clone());
+    }
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{obj}");
+    let _ = out.flush();
+}
+
+static SIGNALLED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_signal(_: libc::c_int) {
+    SIGNALLED.store(true, Ordering::Relaxed);
+}
+
+struct HalfRate {
+    tries: u32,
+    seen_full: bool,
+    last: Option<Instant>,
+}
+
+struct App {
+    s: Settings,
+    tx: Sender<Event>,
+    portal: portal::Portal,
+    kwin: Option<kwin::Kwin>,
+    audio: audio::AudioSync,
+    notifier: util::Notifier,
+    renderer_exe: Option<std::path::PathBuf>,
+    active: bool,
+    target: Option<(String, String)>,
+    pid: Option<u32>,
+    t0: Instant,
+    renderer: Option<renderer::Renderer>,
+    generation: u64,
+    stream_t0: Instant,
+    stats: Value,
+    per_second: VecDeque<u64>,
+    size: Option<(u32, u32)>,
+    restarts: u32,
+    restart_at: Option<Instant>,
+    pending_activate: Option<(Instant, String, String, Option<u32>)>,
+    half_rate: HalfRate,
+    audio_ticks: u32,
+    quit: bool,
+}
+
+impl App {
+    fn base_fps(&self) -> f64 {
+        self.stats["unique"].as_f64().unwrap_or(0.0)
+    }
+
+    fn proc_ms(&self) -> Option<f64> {
+        // The wait for KWin's render (dma-buf fence) happened before arrival in
+        // the shared-memory model audio sync was fitted on.
+        let lat = self.stats["latency_ms"].as_f64().filter(|l| *l > 0.0)?;
+        Some((lat - self.stats["sync_wait_ms"].as_f64().unwrap_or(0.0)).max(0.0))
+    }
+
+    fn emit_state(&self, reason: Option<&str>) {
+        let target = self.target.as_ref().filter(|_| self.active).map(|(a, t)| json!({"app_id": a, "title": t}));
+        emit(
+            "state",
+            json!({
+                "active": self.active,
+                "reason": reason,
+                "target": target,
+                "settings": {
+                    "multiplier": self.s.multiplier, "flow_scale": self.s.flow_scale, "performance": self.s.performance,
+                    "hud": !self.s.no_hud, "gpu": self.s.gpu, "toggle_keys": self.s.toggle_keys, "filter": self.s.filter,
+                    "sharpness": self.s.sharpness, "audio_sync": !self.s.no_audio_sync,
+                    "audio_offset_ms": self.s.audio_offset, "gpu_capture": self.s.gpu_capture,
+                },
+                "renderer": if self.active { Some("rust") } else { None },
+            }),
+        );
+    }
+
+    fn emit_ready(&self) {
+        let k = self.kwin.as_ref();
+        emit(
+            "ready",
+            json!({
+                "toggle_keys": self.s.toggle_keys,
+                "altgr_keys": k.and_then(|k| k.altgr.clone()),
+                "shortcuts_ok": k.is_some_and(|k| k.ok),
+                "conflicts": k.map(|k| k.conflicts.clone()).unwrap_or_default(),
+            }),
+        );
+    }
+
+    fn notify(&mut self, summary: &str, body: &str, urgent: bool) {
+        self.notifier.notify(summary, body, urgent);
+    }
+
+    // ------------------------------------------------------------- streams
+
+    fn build(&mut self, restore_token: Option<String>) -> Result<()> {
+        let exe = self.renderer_exe.clone().ok_or_else(|| anyhow!("tweenglass-renderer not found next to the backend"))?;
+        let cast = self.portal.start_window_cast(restore_token)?;
+        eprintln!("[backend] PipeWire node {} serial {:?}", cast.node, cast.serial);
+        self.generation += 1;
+        let opts = renderer::Options {
+            filter: &self.s.filter,
+            sharpness: self.s.sharpness,
+            gpu: self.s.gpu,
+            dmabuf: self.s.gpu_capture,
+            env: util::lsfg_env(self.s.multiplier, self.s.flow_scale, self.s.performance),
+        };
+        let mut r = renderer::Renderer::start(&exe, cast.fd, cast.serial, opts, self.tx.clone(), self.generation)?;
+        r.set_hud("");
+        self.renderer = Some(r);
+        self.stream_t0 = Instant::now();
+        self.stats = Value::Null;
+        self.per_second.clear();
+        self.size = None;
+        Ok(())
+    }
+
+    fn teardown_stream(&mut self) {
+        self.restart_at = None;
+        if let Some(r) = self.renderer.take() {
+            r.stop();
+        }
+        self.portal.close_session();
+    }
+
+    fn restart(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.restarts += 1;
+        let t = Instant::now();
+        self.teardown_stream();
+        // token returned by the previous Start: same window, no dialog
+        match self.build(None) {
+            Ok(()) => eprintln!("[backend] stream reconnected in {} ms (#{})", t.elapsed().as_millis(), self.restarts),
+            Err(e) => {
+                eprintln!("[backend] reconnect failed: {e:#}");
+                self.deactivate("reconnect failed", false);
+            }
+        }
+    }
+
+    fn schedule_restart(&mut self) {
+        if self.active {
+            self.restart_at = Some(Instant::now() + RESTART_DEBOUNCE);
+        }
+    }
+
+    /// Apply lsfg-vk / capture-mode settings: they are read when the renderer starts.
+    fn restart_presenter(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.teardown_stream();
+        if let Err(e) = self.build(None) {
+            self.deactivate("restart failed", true);
+            emit("error", json!({"message": format!("Could not restart with the new settings: {e:#}")}));
+            return;
+        }
+        self.emit_state(Some("settings applied"));
+    }
+
+    fn audio_target_ms(&self) -> f64 {
+        let extra = (self.proc_ms().unwrap_or(0.0) - 3.5).max(0.0);
+        (audio::video_latency_ms(self.base_fps()) + extra + self.s.audio_offset).max(0.0)
+    }
+
+    fn start_audio(&mut self) {
+        if self.s.no_audio_sync || !self.active {
+            return;
+        }
+        let app = self.target.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        let target = self.audio_target_ms();
+        if !self.audio.start(self.pid, &app, target) {
+            emit("error", json!({"message": "Audio sync unavailable (needs PipeWire with pw-loopback, pw-metadata and pactl)."}));
+        }
+    }
+
+    fn activate(&mut self, app_id: Option<String>, title: String, quiet: bool, pid: Option<u32>) {
+        let mut token = None;
+        if let Some(a) = app_id.as_deref() {
+            match self.portal.forge_window_token(a, &title) {
+                Ok(t) => token = Some(t),
+                Err(e) => eprintln!("[backend] could not pre-select the window ({e:#}); the portal will ask"),
+            }
+        }
+        self.active = true;
+        self.target = Some((app_id.clone().unwrap_or_default(), title.clone()));
+        self.t0 = Instant::now();
+        self.pid = pid;
+        self.half_rate = HalfRate { tries: 0, seen_full: false, last: None };
+        if let Err(e) = self.build(token) {
+            self.deactivate("start failed", true);
+            emit("error", json!({"message": format!("Could not capture the window: {e:#}")}));
+            self.notify("TweenGlass: could not capture the window", &format!("{e:#}"), true);
+            return;
+        }
+        self.start_audio();
+        self.emit_state(Some("activated"));
+        if !quiet {
+            let label = if title.is_empty() { "picked window".to_string() } else { title };
+            self.notify(&format!("TweenGlass ON — {}x", self.s.multiplier), &label, false);
+        }
+    }
+
+    fn deactivate(&mut self, reason: &str, quiet: bool) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        self.audio.stop();
+        self.teardown_stream();
+        self.emit_state(Some(reason));
+        if reason == "quit" || quiet {
+            eprintln!("[backend] OFF ({reason})");
+        } else {
+            self.notify("TweenGlass OFF", reason, false);
+        }
+    }
+
+    fn on_toggle(&mut self, app_id: String, title: String, normal: bool, pid: Option<u32>) {
+        if self.active {
+            self.deactivate("toggled off", false);
+            return;
+        }
+        if !normal || app_id.is_empty() {
+            let what = if title.is_empty() { "the desktop/panel".to_string() } else { title };
+            self.notify("TweenGlass: click the window first", &format!("can't capture {what}"), false);
+            return;
+        }
+        self.activate(Some(app_id), title, false, pid);
+    }
+
+    // ------------------------------------------------------------- commands
+
+    fn handle(&mut self, cmd: &Value) {
+        match cmd["cmd"].as_str().unwrap_or("") {
+            "list_windows" => {
+                let parent = unsafe { libc::getppid() } as u32;
+                if !self.kwin.as_ref().is_some_and(|k| k.list_windows(Some(parent))) {
+                    emit("windows", json!({"items": []}));
+                }
+            }
+            "activate" => {
+                if self.active {
+                    self.deactivate("switching window", true);
+                }
+                let app_id = cmd["app_id"].as_str().unwrap_or("").to_string();
+                let title = cmd["title"].as_str().unwrap_or("").to_string();
+                let pid = cmd["pid"].as_u64().or_else(|| cmd["pid"].as_str().and_then(|p| p.parse().ok())).filter(|p| *p > 0);
+                if let (Some(k), Some(id)) = (self.kwin.as_ref(), cmd["id"].as_str()) {
+                    k.focus_window(id); // raise it: the overlay mirrors it and clicks land on it
+                }
+                self.pending_activate = Some((Instant::now() + Duration::from_millis(350), app_id, title, pid.map(|p| p as u32)));
+            }
+            "deactivate" => self.deactivate("stopped", true),
+            "set" => self.set(cmd),
+            "checks" => emit("checks", checks::system_checks()),
+            "state" => self.emit_state(None),
+            "quit" => self.quit = true,
+            other => emit("error", json!({"message": format!("unknown command {other:?}")})),
+        }
+    }
+
+    fn set(&mut self, cmd: &Value) {
+        let mut restart = false;
+        if let Some(v) = cmd["multiplier"].as_u64() {
+            let v = (v as u32).clamp(2, 4);
+            restart |= v != self.s.multiplier;
+            self.s.multiplier = v;
+        }
+        if let Some(v) = cmd["flow_scale"].as_f64() {
+            let v = v.clamp(0.25, 1.0);
+            restart |= v != self.s.flow_scale;
+            self.s.flow_scale = v;
+        }
+        if let Some(v) = cmd["performance"].as_bool() {
+            restart |= v != self.s.performance;
+            self.s.performance = v;
+        }
+        if cmd.get("gpu").is_some() {
+            let v = cmd["gpu"].as_u64().map(|g| g as u32);
+            restart |= v != self.s.gpu;
+            self.s.gpu = v;
+        }
+        if let Some(v) = cmd["hud"].as_bool() {
+            self.s.no_hud = !v;
+            if self.s.no_hud {
+                if let Some(r) = self.renderer.as_mut() {
+                    r.set_hud("");
+                }
+            }
+        }
+        let mut filter_changed = false;
+        if let Some(f) = cmd["filter"].as_str().filter(|f| FILTERS.contains(f) && *f != self.s.filter) {
+            self.s.filter = f.to_string();
+            filter_changed = true;
+        }
+        if let Some(v) = cmd["sharpness"].as_f64() {
+            let v = v.clamp(0.0, 1.0);
+            filter_changed |= v != self.s.sharpness && SHARPNESS_FILTERS.contains(&self.s.filter.as_str());
+            self.s.sharpness = v;
+        }
+        if let Some(v) = cmd["audio_offset_ms"].as_f64() {
+            self.s.audio_offset = v.clamp(-200.0, 500.0);
+            if self.audio.sink.is_some() {
+                let t = self.audio_target_ms();
+                self.audio.set_delay(t);
+            }
+        }
+        if let Some(v) = cmd["gpu_capture"].as_bool() {
+            if v != self.s.gpu_capture {
+                self.s.gpu_capture = v;
+                restart = true; // new capture path: restart the renderer on the same window
+            }
+        }
+        if let Some(v) = cmd["audio_sync"].as_bool() {
+            self.s.no_audio_sync = !v;
+            if self.s.no_audio_sync {
+                self.audio.stop();
+            } else if self.active && self.audio.sink.is_none() {
+                self.start_audio();
+            }
+        }
+        if let Some(k) = cmd["toggle_keys"].as_str().filter(|k| !k.is_empty() && *k != self.s.toggle_keys) {
+            self.s.toggle_keys = k.to_string();
+            if let Some(kw) = self.kwin.as_mut() {
+                kw.register(k, None);
+            }
+            self.emit_ready();
+        }
+        if restart {
+            self.restart_presenter();
+        } else if filter_changed {
+            let (f, sh) = (self.s.filter.clone(), self.s.sharpness);
+            if let Some(r) = self.renderer.as_mut() {
+                r.set_filter(&f, sh); // applied on the next frame
+            }
+        }
+        self.emit_state(Some("settings"));
+    }
+
+    // ------------------------------------------------------------- renderer events
+
+    fn on_event(&mut self, ev: Event) {
+        match ev {
+            Event::Command(cmd) => self.handle(&cmd),
+            Event::StdinClosed => self.quit = true,
+            Event::Toggle { app_id, title, normal, pid } => self.on_toggle(app_id, title, normal, pid),
+            Event::QuitShortcut => self.quit = true,
+            Event::Windows(js) => {
+                let items: Value = serde_json::from_str(&js).unwrap_or_else(|_| json!([]));
+                emit("windows", json!({"items": items}));
+            }
+            Event::RendererStats { generation, stats } if generation == self.generation => {
+                self.per_second.push_back(stats["capture_1s"].as_u64().unwrap_or(0));
+                while self.per_second.len() > 8 {
+                    self.per_second.pop_front();
+                }
+                self.stats = stats;
+            }
+            Event::RendererFormat { generation, width, height } if generation == self.generation => {
+                let old = self.size.replace((width, height));
+                if old.is_some_and(|o| o != (width, height)) {
+                    // KWin: a window cast that renegotiates to a new size stops
+                    // producing frames. A fresh portal session captures it fine.
+                    eprintln!("[backend] source resized to {width}x{height} — reconnecting");
+                    self.schedule_restart();
+                }
+            }
+            Event::RendererExited { generation, got_stats } if generation == self.generation && self.active => {
+                if got_stats {
+                    self.deactivate("renderer stopped", false);
+                } else {
+                    emit("error", json!({"message": "The renderer could not start (see the log)."}));
+                    self.deactivate("start failed", true);
+                }
+            }
+            _ => {} // events from a renderer we already replaced
+        }
+    }
+
+    // ------------------------------------------------------------- timers
+
+    fn hud_tick(&mut self) {
+        let text = format!("{:.0} / {:.0}", self.base_fps(), self.renderer.as_ref().map_or(0.0, |r| r.output_fps(1.0)));
+        let hide = self.s.no_hud;
+        if let Some(r) = self.renderer.as_mut() {
+            r.set_hud(if hide { "" } else { &text });
+        }
+    }
+
+    fn stats_tick(&self) {
+        let Some(r) = self.renderer.as_ref().filter(|_| self.active) else { return };
+        emit(
+            "stats",
+            json!({
+                "base": (self.base_fps() * 10.0).round() / 10.0,
+                "output": (r.output_fps(2.0) * 10.0).round() / 10.0,
+                "capture": (self.base_fps() * 10.0).round() / 10.0,
+                "reconnects": self.restarts,
+                "audio_delay_ms": self.audio.sink.as_ref().map(|_| self.audio.delay_ms.round()),
+                "audio_streams": self.audio.streams(),
+                "processing_ms": self.proc_ms().map(|p| (p * 10.0).round() / 10.0),
+                "capture_mode": if self.stats["memory"].as_str() == Some("DataType::DmaBuf") { "gpu" } else { "memory" },
+                "gpu_capture_unavailable": self.s.gpu_capture && self.stats["memory"].as_str() == Some("DataType::MemFd"),
+                "renderer": "rust",
+            }),
+        );
+    }
+
+    fn audio_tick(&mut self) {
+        // New streams appear whenever the app starts another video/tab; follow
+        // the content frame rate (24/30/60 fps) every few seconds.
+        if !self.active || self.audio.sink.is_none() {
+            return;
+        }
+        self.audio.poll();
+        self.audio_ticks += 1;
+        let settled = self.t0.elapsed() > Duration::from_secs(3);
+        if settled && self.audio_ticks % 3 == 0 && self.base_fps() >= 5.0 && self.proc_ms().is_some() {
+            let t = self.audio_target_ms();
+            self.audio.set_delay(t);
+        }
+    }
+
+    /// KWin sometimes settles into sending only part of a window cast's frames
+    /// (a 60 fps video at exactly 30, or a steady 36-45, for the whole session).
+    /// A fresh portal session often comes back at the full rate. 32-47 fps
+    /// matches no real video rate: retry up to 3x. A clean 30 looks exactly like
+    /// a real 30 fps video, so retry it once (twice if this window was seen at ~60).
+    fn half_rate_watch(&mut self) {
+        if !self.active || self.renderer.is_none() || self.restart_at.is_some() {
+            return;
+        }
+        if self.stream_t0.elapsed() < Duration::from_millis(4500) || self.per_second.len() < 4 {
+            return;
+        }
+        let ps: Vec<u64> = self.per_second.iter().rev().take(4).copied().collect();
+        if ps.iter().sum::<u64>() < 20 {
+            return; // paused / static window
+        }
+        let rate = ps.iter().sum::<u64>() as f64 / 4.0;
+        if rate > 48.0 {
+            self.half_rate.tries = 0;
+            self.half_rate.seen_full = true;
+            return;
+        }
+        if ps.iter().max().unwrap() - ps.iter().min().unwrap() > 6 {
+            return; // fluctuating: the app's own pace, not a stuck capture
+        }
+        let gap = self.stats["interval_ms_median"].as_f64().unwrap_or(0.0) / 1000.0;
+        let limit = if ps.iter().all(|r| (31..=48).contains(r)) {
+            3
+        } else if ps.iter().all(|r| (27..=32).contains(r)) && (0.030..=0.0367).contains(&gap) {
+            if self.half_rate.seen_full { 2 } else { 1 }
+        } else {
+            return;
+        };
+        let spaced = self.half_rate.last.is_none_or(|l| l.elapsed() > Duration::from_secs(5));
+        if self.half_rate.tries < limit && spaced {
+            self.half_rate.tries += 1;
+            self.half_rate.last = Some(Instant::now());
+            eprintln!(
+                "[backend] capture steady at {rate:.1} fps: reopening the window cast in case KWin is dropping frames (try {}/{limit})",
+                self.half_rate.tries
+            );
+            self.restart();
+        }
+    }
+
+    fn progress(&self) {
+        if self.active {
+            eprintln!(
+                "[backend] t+{}s capture={} unique={} output={:.1}fps reconnects={}",
+                self.t0.elapsed().as_secs(),
+                self.stats["capture"],
+                self.stats["unique"],
+                self.renderer.as_ref().map_or(0.0, |r| r.output_fps(5.0)),
+                self.restarts
+            );
+        }
+    }
+}
+
+fn spawn_stdin(tx: Sender<Event>) {
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            if line.trim().is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<Value>(&line) {
+                Ok(v) => {
+                    let _ = tx.send(Event::Command(v));
+                }
+                Err(e) => emit("error", json!({"message": format!("bad command {:?}: {e}", &line[..line.len().min(200)])})),
+            }
+        }
+        let _ = tx.send(Event::StdinClosed); // EOF: the UI went away
+    });
+}
+
+fn main() -> Result<()> {
+    let s = parse_args()?;
+    unsafe {
+        libc::signal(libc::SIGTERM, on_signal as *const () as usize);
+        libc::signal(libc::SIGINT, on_signal as *const () as usize);
+        libc::signal(libc::SIGHUP, on_signal as *const () as usize);
+    }
+    let (tx, rx): (Sender<Event>, Receiver<Event>) = channel();
+    let conn = zbus::blocking::Connection::session().context("connect to the session bus")?;
+    let portal = portal::Portal::new(conn.clone())?;
+    let kwin = match kwin::Kwin::new(&conn, tx.clone()) {
+        Ok(mut k) => {
+            k.register(&s.toggle_keys, if s.ipc { None } else { Some(s.stop_keys.as_str()) });
+            Some(k)
+        }
+        Err(e) => {
+            eprintln!("[backend] KWin integration unavailable: {e:#}");
+            None
+        }
+    };
+    let mut app = App {
+        renderer_exe: checks::renderer_path(),
+        s,
+        tx: tx.clone(),
+        portal,
+        kwin,
+        audio: audio::AudioSync::new(),
+        notifier: util::Notifier::new(),
+        active: false,
+        target: None,
+        pid: None,
+        t0: Instant::now(),
+        renderer: None,
+        generation: 0,
+        stream_t0: Instant::now(),
+        stats: Value::Null,
+        per_second: VecDeque::new(),
+        size: None,
+        restarts: 0,
+        restart_at: None,
+        pending_activate: None,
+        half_rate: HalfRate { tries: 0, seen_full: false, last: None },
+        audio_ticks: 0,
+        quit: false,
+    };
+    if app.renderer_exe.is_none() {
+        eprintln!("[backend] WARNING: tweenglass-renderer not found next to the backend");
+    }
+
+    if app.s.ipc {
+        spawn_stdin(tx.clone());
+        emit("hello", json!({"protocol": 1}));
+        app.emit_ready();
+        app.emit_state(Some("started"));
+    } else if app.s.now || app.kwin.as_ref().is_none_or(|k| !k.ok) {
+        app.activate(None, String::new(), false, None);
+    } else if let Some(c) = app.kwin.as_ref().map(|k| k.conflicts.clone()).filter(|c| !c.is_empty()) {
+        let keys = app.s.toggle_keys.clone();
+        app.notify(
+            &format!("TweenGlass: {keys} is taken"),
+            &format!("Also bound to {}. Free it in System Settings → Shortcuts, or use --toggle-keys.", c.join("; ")),
+            true,
+        );
+    } else {
+        let keys = app.s.toggle_keys.clone();
+        app.notify("TweenGlass ready", &format!("Click the video window and press {keys}"), false);
+    }
+
+    let started = Instant::now();
+    let mut next = [Instant::now(); 5]; // stats, hud, audio, watchdog, progress
+    let periods = [1000, 500, 1000, 1000, 5000].map(Duration::from_millis);
+    while !app.quit && !SIGNALLED.load(Ordering::Relaxed) {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(ev) => app.on_event(ev),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        let now = Instant::now();
+        if app.pending_activate.as_ref().is_some_and(|p| now >= p.0) {
+            let (_, app_id, title, pid) = app.pending_activate.take().unwrap();
+            app.activate(Some(app_id).filter(|a| !a.is_empty()), title, true, pid);
+        }
+        if app.restart_at.is_some_and(|t| now >= t) {
+            app.restart_at = None;
+            app.restart();
+        }
+        for (i, n) in next.iter_mut().enumerate() {
+            if now >= *n {
+                *n = now + periods[i];
+                match i {
+                    0 if app.s.ipc => app.stats_tick(),
+                    1 => app.hud_tick(),
+                    2 => app.audio_tick(),
+                    3 => app.half_rate_watch(),
+                    4 => app.progress(),
+                    _ => {}
+                }
+            }
+        }
+        if app.s.seconds > 0.0 && started.elapsed().as_secs_f64() >= app.s.seconds {
+            break;
+        }
+    }
+    // Always close the renderer, the loopback and the KWin script.
+    app.deactivate("quit", true);
+    app.audio.stop();
+    if let Some(k) = app.kwin.as_mut() {
+        k.close();
+    }
+    Ok(())
+}

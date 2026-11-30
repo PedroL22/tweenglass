@@ -50,6 +50,10 @@ fn parse_args() -> Result<Args> {
             "--no-dmabuf" => args.dmabuf = false,
             "--filter" => args.filter = value()?,
             "--sharpness" => args.sharpness = value()?.parse().context("--sharpness")?,
+            "--probe-system" => {
+                println!("{}", probe_system());
+                std::process::exit(0);
+            }
             "-h" | "--help" => {
                 eprintln!("usage: tweenglass-renderer [--pw-fd FD] [--target NODE_SERIAL] [--seconds N] [--present [--gpu N] [--no-dmabuf] [--filter NAME [--sharpness 0..1]]]");
                 std::process::exit(0);
@@ -75,6 +79,56 @@ fn main() -> Result<()> {
     let result = capture::run(fd, args.target, args.seconds, sink, args.dmabuf, quit);
     drop(presenter); // stops the present loop and tears the overlay down
     result
+}
+
+/// What the doctor needs and only a Vulkan/Wayland client can tell: the Vulkan
+/// devices (same enumeration --gpu indexes) and whether the compositor offers
+/// wlr-layer-shell (the overlay needs it).
+fn probe_system() -> serde_json::Value {
+    let gpus = (|| -> Result<Vec<serde_json::Value>> {
+        use ash::vk;
+        let entry = unsafe { ash::Entry::load()? };
+        let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_1);
+        let instance = unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None)? };
+        let out = unsafe { instance.enumerate_physical_devices()? }
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| {
+                let props = unsafe { instance.get_physical_device_properties(p) };
+                let name = unsafe { std::ffi::CStr::from_ptr(props.device_name.as_ptr()) }.to_string_lossy().into_owned();
+                serde_json::json!({
+                    "index": i,
+                    "name": name,
+                    "vendor": format!("{:x}", props.vendor_id),
+                    "device": format!("{:x}", props.device_id),
+                    "discrete": props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU,
+                })
+            })
+            .collect();
+        unsafe { instance.destroy_instance(None) };
+        Ok(out)
+    })()
+    .unwrap_or_default();
+    let layer_shell = (|| -> Result<bool> {
+        let conn = wayland_client::Connection::connect_to_env()?;
+        let (globals, _q) = wayland_client::globals::registry_queue_init::<Registry>(&conn)?;
+        Ok(globals.contents().with_list(|l| l.iter().any(|g| g.interface == "zwlr_layer_shell_v1")))
+    })()
+    .unwrap_or(false);
+    serde_json::json!({"gpus": gpus, "layer_shell": layer_shell})
+}
+
+struct Registry;
+impl wayland_client::Dispatch<wayland_client::protocol::wl_registry::WlRegistry, wayland_client::globals::GlobalListContents> for Registry {
+    fn event(
+        _: &mut Self,
+        _: &wayland_client::protocol::wl_registry::WlRegistry,
+        _: wayland_client::protocol::wl_registry::Event,
+        _: &wayland_client::globals::GlobalListContents,
+        _: &wayland_client::Connection,
+        _: &wayland_client::QueueHandle<Self>,
+    ) {
+    }
 }
 
 /// Read commands from stdin (the orchestrator). EOF means the parent is gone: quit.
