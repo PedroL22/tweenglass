@@ -11,6 +11,7 @@
 //! human logs on stderr.
 
 mod capture;
+mod filter;
 mod present;
 
 use anyhow::{bail, Context, Result};
@@ -24,10 +25,12 @@ struct Args {
     present: bool,
     gpu: Option<usize>,
     dmabuf: bool,
+    filter: String,
+    sharpness: f32,
 }
 
 fn parse_args() -> Result<Args> {
-    let mut args = Args { pw_fd: None, target: None, seconds: 0.0, present: false, gpu: None, dmabuf: true };
+    let mut args = Args { pw_fd: None, target: None, seconds: 0.0, present: false, gpu: None, dmabuf: true, filter: "off".into(), sharpness: 0.5 };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut value = || it.next().with_context(|| format!("{a} needs a value"));
@@ -38,8 +41,10 @@ fn parse_args() -> Result<Args> {
             "--present" => args.present = true,
             "--gpu" => args.gpu = Some(value()?.parse().context("--gpu")?),
             "--no-dmabuf" => args.dmabuf = false,
+            "--filter" => args.filter = value()?,
+            "--sharpness" => args.sharpness = value()?.parse().context("--sharpness")?,
             "-h" | "--help" => {
-                eprintln!("usage: tweenglass-renderer [--pw-fd FD] [--target NODE_SERIAL] [--seconds N] [--present [--gpu N] [--no-dmabuf]]");
+                eprintln!("usage: tweenglass-renderer [--pw-fd FD] [--target NODE_SERIAL] [--seconds N] [--present [--gpu N] [--no-dmabuf] [--filter NAME [--sharpness 0..1]]]");
                 std::process::exit(0);
             }
             other => bail!("unknown argument {other:?}"),
@@ -54,6 +59,9 @@ fn main() -> Result<()> {
     // else in this process owns it.
     let fd = args.pw_fd.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
     let presenter = if args.present { Some(Rc::new(present::Presenter::start(args.gpu)?)) } else { None };
+    if let Some(p) = &presenter {
+        p.set_filter(&args.filter, args.sharpness)?;
+    }
     let sink = presenter.clone().map(|p| p as Rc<dyn capture::FrameSink>);
     let result = capture::run(fd, args.target, args.seconds, sink, args.dmabuf);
     drop(presenter); // stops the present loop and tears the overlay down
@@ -83,6 +91,8 @@ impl capture::FrameSink for present::Presenter {
             "replaced": self.slots.replaced.load(Relaxed),
             "dropped": self.slots.dropped.load(Relaxed),
             "gpu": self.gpu_name,
+            "filter": self.stats.filter.lock().unwrap().0,
+            "filter_error": *self.stats.filter_error.lock().unwrap(),
         })
     }
 }

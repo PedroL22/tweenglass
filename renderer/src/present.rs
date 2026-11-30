@@ -16,6 +16,7 @@
 //! and presents only when a new frame arrives (or on resize): every present is
 //! a base frame for lsfg-vk.
 
+use crate::filter::{self, FilterChain};
 use anyhow::{anyhow, bail, Context, Result};
 use ash::vk;
 use std::ffi::{c_void, CStr};
@@ -118,6 +119,7 @@ fn barrier(
 struct SlotImage {
     image: vk::Image,
     memory: vk::DeviceMemory,
+    view: vk::ImageView,
     width: u32,
     height: u32,
     initialized: bool,
@@ -145,12 +147,14 @@ impl SlotImage {
                 .device
                 .allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty), None)?;
             gpu.device.bind_image_memory(image, memory, 0)?;
-            Ok(Self { image, memory, width, height, initialized: false })
+            let view = filter::view(&gpu.device, image, SRC_FORMAT)?;
+            Ok(Self { image, memory, view, width, height, initialized: false })
         }
     }
 
     fn destroy(self, gpu: &Gpu) {
         unsafe {
+            gpu.device.destroy_image_view(self.view, None);
             gpu.device.destroy_image(self.image, None);
             gpu.device.free_memory(self.memory, None);
         }
@@ -651,8 +655,13 @@ fn create_gpu(display: *mut c_void, surface_ptr: *mut c_void, gpu_index: Option<
         }
         let prio = [1.0f32];
         let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio)];
+        let mut v13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true); // filter passes
         let device = instance
-            .create_device(pdev, &vk::DeviceCreateInfo::default().queue_create_infos(&qinfo).enabled_extension_names(&dexts), None)
+            .create_device(
+                pdev,
+                &vk::DeviceCreateInfo::default().queue_create_infos(&qinfo).enabled_extension_names(&dexts).push_next(&mut v13),
+                None,
+            )
             .context("create Vulkan device")?;
         let queue = device.get_device_queue(qf, 0);
         let mem_props = instance.get_physical_device_memory_properties(pdev);
@@ -668,6 +677,8 @@ struct Swapchain {
     loader: ash::khr::swapchain::Device,
     handle: vk::SwapchainKHR,
     images: Vec<vk::Image>,
+    views: Vec<vk::ImageView>,
+    format: vk::Format,
     extent: vk::Extent2D,
     present_done: Vec<vk::Semaphore>, // one per image: signalled by our submit, waited by present
 }
@@ -723,6 +734,7 @@ fn create_swapchain(
             .iter()
             .map(|_| gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None))
             .collect::<Result<Vec<_>, _>>()?;
+        let views = images.iter().map(|&i| filter::view(&gpu.device, i, format.format)).collect::<Result<Vec<_>>>()?;
         eprintln!(
             "[renderer] swapchain {}x{} FIFO x{} images (format {:?})",
             extent.width,
@@ -730,7 +742,7 @@ fn create_swapchain(
             images.len(),
             format.format
         );
-        Ok(Swapchain { loader, handle, images, extent, present_done })
+        Ok(Swapchain { loader, handle, images, views, format: format.format, extent, present_done })
     }
 }
 
@@ -739,6 +751,9 @@ impl Swapchain {
         unsafe {
             for s in self.present_done {
                 gpu.device.destroy_semaphore(s, None);
+            }
+            for v in self.views {
+                gpu.device.destroy_image_view(v, None);
             }
             self.loader.destroy_swapchain(self.handle, None);
         }
@@ -762,6 +777,10 @@ pub fn letterbox(src: (u32, u32), dst: (u32, u32)) -> (i32, i32, i32, i32) {
 pub struct PresenterStats {
     pub presents: AtomicU64,
     pub present_us: AtomicU64, // last record+submit+present duration
+    /// Requested filter and sharpness; `filter_changed` tells the presenter to rebuild.
+    pub filter: Mutex<(String, f32)>,
+    pub filter_changed: AtomicBool,
+    pub filter_error: Mutex<Option<String>>,
 }
 
 pub struct Presenter {
@@ -786,6 +805,19 @@ impl Presenter {
         })?;
         let (slots, stats, gpu_name) = rx.recv().context("presenter thread died during setup")??;
         Ok(Self { slots, stats, gpu_name, thread: Some(thread) })
+    }
+}
+
+impl Presenter {
+    /// Switch the scaling filter (applied on the next frame).
+    pub fn set_filter(&self, name: &str, sharpness: f32) -> Result<()> {
+        if !filter::FILTERS.contains(&name) {
+            bail!("unknown filter {name:?} (one of {})", filter::FILTERS.join(", "));
+        }
+        *self.stats.filter.lock().unwrap() = (name.to_string(), sharpness.clamp(0.0, 1.0));
+        self.stats.filter_changed.store(true, Ordering::Relaxed);
+        self.slots.ready.notify_all();
+        Ok(())
     }
 }
 
@@ -837,7 +869,13 @@ fn presenter_main(gpu_index: Option<usize>, ready_tx: &std::sync::mpsc::Sender<R
     let surface_fn = ash::khr::surface::Instance::new(&gpu.entry, &gpu.instance);
 
     let slots = Arc::new(FrameSlots::new(gpu.clone())?);
-    let stats = Arc::new(PresenterStats { presents: AtomicU64::new(0), present_us: AtomicU64::new(0) });
+    let stats = Arc::new(PresenterStats {
+        presents: AtomicU64::new(0),
+        present_us: AtomicU64::new(0),
+        filter: Mutex::new(("off".into(), 0.5)),
+        filter_changed: AtomicBool::new(false),
+        filter_error: Mutex::new(None),
+    });
 
     let device = &gpu.device;
     let (pool, cmd, fence, acquired) = unsafe {
@@ -856,6 +894,8 @@ fn presenter_main(gpu_index: Option<usize>, ready_tx: &std::sync::mpsc::Sender<R
     let _ = ready_tx.send(Ok((slots.clone(), stats.clone(), gpu.name.clone())));
 
     let mut swapchain: Option<Swapchain> = None;
+    let mut chain: Option<FilterChain> = None;
+    let mut sharpness = 0.5f32;
     let mut need_redraw = false;
     let wl_fd = conn.backend().poll_fd().as_raw_fd();
 
@@ -884,6 +924,26 @@ fn presenter_main(gpu_index: Option<usize>, ready_tx: &std::sync::mpsc::Sender<R
                 let new = create_swapchain(&gpu, &surface_fn, vk_surface, size, swapchain.as_ref())?;
                 if let Some(old) = swapchain.replace(new) {
                     old.destroy(&gpu);
+                }
+                need_redraw = true;
+            }
+
+            if let Some(sc) = swapchain.as_ref().filter(|_| stats.filter_changed.swap(false, Ordering::Relaxed)) {
+                let (name, sharp) = stats.filter.lock().unwrap().clone();
+                sharpness = sharp;
+                if chain.as_ref().map(|c| c.name.as_str()) != Some(name.as_str()) {
+                    unsafe { device.device_wait_idle()? };
+                    chain = None;
+                    if filter::pass_count(&name) > 0 {
+                        match FilterChain::new(device, &name, sc.format) {
+                            Ok(c) => chain = Some(c),
+                            Err(e) => {
+                                eprintln!("[renderer] filter {name}: {e:#}");
+                                *stats.filter_error.lock().unwrap() = Some(format!("{e:#}"));
+                            }
+                        }
+                    }
+                    eprintln!("[renderer] filter: {name} (sharpness {sharpness})");
                 }
                 need_redraw = true;
             }
@@ -920,7 +980,7 @@ fn presenter_main(gpu_index: Option<usize>, ready_tx: &std::sync::mpsc::Sender<R
             // uploader only writes Free/Ready slots).
             let src = draw.and_then(|i| {
                 let g = slots.slots.lock().unwrap();
-                g[i].image.as_ref().map(|im| (im.image, im.width, im.height))
+                g[i].image.as_ref().map(|im| (im.image, im.view, im.width, im.height))
             });
             unsafe {
                 device.wait_for_fences(&[fence], true, u64::MAX)?;
@@ -940,10 +1000,18 @@ fn presenter_main(gpu_index: Option<usize>, ready_tx: &std::sync::mpsc::Sender<R
                 device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
 
                 let dst = sc.images[image_index as usize];
+                if let (Some(ch), Some((image, view, w, h))) = (chain.as_mut(), src) {
+                    // Filter passes: sample the slot image, draw into the swapchain image.
+                    barrier(&gpu, cmd, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::SHADER_READ);
+                    ch.record(&gpu.mem_props, cmd, view, (w, h), dst, sc.views[image_index as usize], sc.extent, sharpness)?;
+                    barrier(&gpu, cmd, dst, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR, vk::AccessFlags::COLOR_ATTACHMENT_WRITE, vk::AccessFlags::empty());
+                    // Back to the layout the uploader expects.
+                    barrier(&gpu, cmd, image, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::AccessFlags::SHADER_READ, vk::AccessFlags::TRANSFER_READ);
+                } else {
                 barrier(&gpu, cmd, dst, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE);
                 let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
                 device.cmd_clear_color_image(cmd, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] }, &[range]);
-                if let Some((image, w, h)) = src {
+                if let Some((image, _, w, h)) = src {
                     // Make the uploader's (earlier, other-thread) copy visible to this blit.
                     barrier(&gpu, cmd, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::TRANSFER_READ);
                     let (x0, y0, x1, y1) = letterbox((w, h), (sc.extent.width, sc.extent.height));
@@ -956,6 +1024,7 @@ fn presenter_main(gpu_index: Option<usize>, ready_tx: &std::sync::mpsc::Sender<R
                     device.cmd_blit_image(cmd, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[blit], vk::Filter::LINEAR);
                 }
                 barrier(&gpu, cmd, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::empty());
+                }
                 device.end_command_buffer(cmd)?;
 
                 let waits = [acquired];
@@ -992,6 +1061,7 @@ fn presenter_main(gpu_index: Option<usize>, ready_tx: &std::sync::mpsc::Sender<R
 
     unsafe {
         let _ = device.device_wait_idle();
+        drop(chain.take());
         if let Some(sc) = swapchain.take() {
             sc.destroy(&gpu);
         }
