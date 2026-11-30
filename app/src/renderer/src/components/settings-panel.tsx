@@ -10,6 +10,7 @@ import { Switch } from "@/components/ui/switch";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import type { BackendView } from "@/hooks/use-backend";
 import { fmt, type Strings } from "../../../shared/i18n";
+import { recommend } from "../../../shared/recommend";
 import { FILTERS, type FilterId, SHARPNESS_FILTERS, type Settings } from "../../../shared/protocol";
 import { Keys } from "./status-card";
 
@@ -26,9 +27,6 @@ function Row({ title, hint, children }: { title: string; hint?: string; children
 }
 
 /** Highest of 2–4 that the display can show for a given content fps. */
-export function recommend(baseFps: number, hz: number): 2 | 3 | 4 {
-  return Math.max(2, Math.min(4, Math.floor((hz + 0.5) / baseFps))) as 2 | 3 | 4;
-}
 
 const MODS: Record<string, string> = { Control: "Ctrl", Alt: "Alt", Shift: "Shift", Meta: "Meta" };
 

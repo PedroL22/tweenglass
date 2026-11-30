@@ -62,10 +62,11 @@ impl Stats {
         };
         keep(&mut self.arrivals);
         keep(&mut self.unique);
-        let last_second = recent.iter().filter(|t| now.duration_since(**t) <= Duration::from_secs(1)).count();
+        let in_last_second = |v: &[Instant]| v.iter().filter(|t| now.duration_since(**t) <= Duration::from_secs(1)).count();
         serde_json::json!({
             "type": "stats",
-            "capture_1s": last_second,
+            "capture_1s": in_last_second(&recent),
+            "unique_1s": in_last_second(&unique),
             "capture": recent.len() as f64 / 2.0,
             "unique": unique.len() as f64 / 2.0,
             "interval_ms_median": pct(0.5),

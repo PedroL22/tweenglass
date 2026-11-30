@@ -501,7 +501,10 @@ impl App {
                 emit("windows", json!({"items": items}));
             }
             Event::RendererStats { generation, stats } if generation == self.generation => {
-                self.per_second.push_back(stats["capture_1s"].as_u64().unwrap_or(0));
+                // New frames, not deliveries: apps like Chrome resend unchanged
+                // frames (a 24 fps video arrived ~37 times a second), which
+                // looked like a stuck cast and caused needless reconnects.
+                self.per_second.push_back(stats["unique_1s"].as_u64().unwrap_or(0));
                 while self.per_second.len() > 8 {
                     self.per_second.pop_front();
                 }
