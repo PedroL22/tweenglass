@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The fps counter ("base / output") drawn into the presented frames, top-left.
-//! A 5x7 bitmap font at 2x: digits 14 px tall, the size the Python overlay
-//! settled on. Rasterised on the CPU only when the text changes, then
-//! alpha-blended over the frame (light text, dark outline, no box).
+//! The system monospace bold font (fontconfig), anti-aliased, digits 14 px
+//! tall (the size settled on with the user), light text with a dark outline,
+//! no box. A 5x7 bitmap font is the fallback when no font file is found.
+//! Rasterised on the CPU only when the text changes, then alpha-blended over
+//! the frame.
 
 use crate::filter::{image_barrier, view};
 use anyhow::{anyhow, Context, Result};
 use ash::vk;
 
 const SCALE: usize = 2;
+const DIGIT_PX: f32 = 14.0; // height of a digit on screen
 const ORIGIN: (f32, f32) = (18.0, 15.0); // px from the top-left corner
 const TEXT_RGB: [u8; 3] = [0xe6, 0xe6, 0xe6];
 const OUTLINE_ALPHA: u8 = 0xc0;
@@ -34,8 +37,86 @@ fn glyph(c: char) -> [u8; 7] {
     }
 }
 
-/// Premultiplied RGBA pixels for `text`, with a 1-px outline (+1 px margin).
+/// The monospace bold font fontconfig picks (what GTK/Pango used for the old
+/// counter), or $TWEENGLASS_HUD_FONT.
+fn font() -> Option<&'static fontdue::Font> {
+    static FONT: std::sync::OnceLock<Option<fontdue::Font>> = std::sync::OnceLock::new();
+    FONT.get_or_init(|| {
+        let path = std::env::var("TWEENGLASS_HUD_FONT").ok().or_else(|| {
+            let out = std::process::Command::new("fc-match").args(["-f", "%{file}", "monospace:bold"]).output().ok()?;
+            Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|p| !p.is_empty())
+        })?;
+        let bytes = std::fs::read(&path).ok()?;
+        let f = fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()).ok();
+        if f.is_some() {
+            eprintln!("[renderer] fps counter font: {path}");
+        }
+        f
+    })
+    .as_ref()
+}
+
+/// Premultiplied RGBA pixels for `text`: anti-aliased with the system font when
+/// there is one, else the bitmap font.
 pub fn rasterize(text: &str) -> (usize, usize, Vec<u8>) {
+    match font() {
+        Some(f) => rasterize_font(f, text),
+        None => rasterize_bitmap(text),
+    }
+}
+
+fn rasterize_font(font: &fontdue::Font, text: &str) -> (usize, usize, Vec<u8>) {
+    // Size the font so a digit is DIGIT_PX tall.
+    let probe = font.metrics('0', 100.0).height.max(1) as f32;
+    let px = DIGIT_PX * 100.0 / probe;
+    let lm = font.horizontal_line_metrics(px);
+    let ascent = lm.map_or(px, |l| l.ascent).ceil() as i32;
+    let descent = lm.map_or(0.0, |l| -l.descent).ceil() as i32;
+    let glyphs: Vec<(fontdue::Metrics, Vec<u8>)> = text.chars().map(|c| font.rasterize(c, px)).collect();
+    let pad = 2usize; // room for the outline
+    let w = (glyphs.iter().map(|(m, _)| m.advance_width).sum::<f32>().ceil() as usize + 2 * pad).max(1);
+    let h = (ascent + descent) as usize + 2 * pad;
+    let mut cov = vec![0f32; w * h];
+    let mut pen = pad as f32;
+    for (m, bmp) in &glyphs {
+        let x0 = pen.round() as i32 + m.xmin;
+        let y0 = pad as i32 + ascent - (m.height as i32 + m.ymin);
+        for gy in 0..m.height {
+            for gx in 0..m.width {
+                let (x, y) = (x0 + gx as i32, y0 + gy as i32);
+                if x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h {
+                    let c = &mut cov[y as usize * w + x as usize];
+                    *c = c.max(bmp[gy * m.width + gx] as f32 / 255.0);
+                }
+            }
+        }
+        pen += m.advance_width;
+    }
+    let mut px_out = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let c = cov[y * w + x];
+            // outline: the coverage grown by one pixel, in black
+            let mut d = 0f32;
+            for yy in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+                for xx in x.saturating_sub(1)..=(x + 1).min(w - 1) {
+                    d = d.max(cov[yy * w + xx]);
+                }
+            }
+            let o = d * OUTLINE_ALPHA as f32 / 255.0;
+            let a = c + o * (1.0 - c);
+            let i = (y * w + x) * 4;
+            for k in 0..3 {
+                px_out[i + k] = (TEXT_RGB[k] as f32 * c).round() as u8; // premultiplied, outline is black
+            }
+            px_out[i + 3] = (a * 255.0).round() as u8;
+        }
+    }
+    (w, h, px_out)
+}
+
+/// Premultiplied RGBA pixels for `text` in the 5x7 bitmap font, with a 1-px outline (+1 px margin).
+pub fn rasterize_bitmap(text: &str) -> (usize, usize, Vec<u8>) {
     let chars: Vec<char> = text.chars().collect();
     let (gw, gh) = (5 * SCALE, 7 * SCALE);
     let adv = gw + SCALE; // one scaled column of spacing
@@ -335,7 +416,7 @@ mod tests {
 
     #[test]
     fn digits_are_14px_tall_with_outline() {
-        let (w, h, px) = rasterize("60 / 120");
+        let (w, h, px) = rasterize_bitmap("60 / 120");
         assert_eq!(h, 7 * SCALE + 2);
         assert_eq!(w, 8 * (5 * SCALE + SCALE) + 2);
         // some text pixels and some outline pixels, the rest transparent
@@ -345,7 +426,21 @@ mod tests {
 
     #[test]
     fn empty_text_rasterises_to_a_tiny_transparent_image() {
+        let (_, _, px) = rasterize_bitmap("");
+        assert!(px.chunks(4).all(|p| p[3] == 0));
         let (_, _, px) = rasterize("");
         assert!(px.chunks(4).all(|p| p[3] == 0));
+    }
+
+    #[test]
+    fn system_font_digits_are_14px_tall() {
+        let Some(f) = font() else { return }; // no fontconfig font here: the bitmap path is tested above
+        let (w, h, px) = rasterize_font(f, "0");
+        // rows with solid text (alpha from the glyph, not just the outline)
+        let rows: Vec<usize> = (0..h).filter(|y| (0..w).any(|x| px[(y * w + x) * 4] > 0x80)).collect();
+        let height = rows.last().unwrap() - rows.first().unwrap() + 1;
+        assert!((13..=15).contains(&height), "digit height {height}");
+        // anti-aliased: intermediate alpha values exist
+        assert!(px.chunks(4).any(|p| p[3] > 0x20 && p[3] < 0xe0));
     }
 }
