@@ -14,6 +14,13 @@ use std::time::{Duration, Instant};
 /// Bytes hashed per frame to spot duplicates (cursor/UI damage with no new content).
 const HASH_SAMPLES: usize = 4096;
 
+/// Where captured frames go (the presenter), plus its own numbers for the stats line.
+pub trait FrameSink {
+    /// A frame with new content: BGRx/BGRA, `stride` bytes per row.
+    fn frame(&self, width: u32, height: u32, stride: u32, bytes: &[u8]);
+    fn stats(&self) -> serde_json::Value;
+}
+
 #[derive(Default)]
 struct Stats {
     format: Option<(u32, u32, String)>,
@@ -111,7 +118,7 @@ fn format_params() -> Vec<u8> {
         .into_inner()
 }
 
-pub fn run(fd: Option<OwnedFd>, target: Option<String>, seconds: f64) -> Result<()> {
+pub fn run(fd: Option<OwnedFd>, target: Option<String>, seconds: f64, sink: Option<Rc<dyn FrameSink>>) -> Result<()> {
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None).context("pipewire main loop")?;
     let context = pw::context::ContextRc::new(&mainloop, None).context("pipewire context")?;
@@ -136,6 +143,7 @@ pub fn run(fd: Option<OwnedFd>, target: Option<String>, seconds: f64) -> Result<
     let stats = Rc::new(RefCell::new(Stats::default()));
     let s_param = stats.clone();
     let s_proc = stats.clone();
+    let sink_proc = sink.clone();
     let _listener = stream
         .add_local_listener_with_user_data(())
         .state_changed(|_, _, old, new| eprintln!("[renderer] stream state {old:?} -> {new:?}"))
@@ -166,6 +174,7 @@ pub fn run(fd: Option<OwnedFd>, target: Option<String>, seconds: f64) -> Result<
             let mut st = s_proc.borrow_mut();
             st.data_type = Some(format!("{:?}", d.type_()));
             let size = d.chunk().size() as usize;
+            let chunk_stride = d.chunk().stride();
             st.arrivals.push(now);
             if let Some(bytes) = d.data() {
                 let len = size.min(bytes.len());
@@ -173,12 +182,24 @@ pub fn run(fd: Option<OwnedFd>, target: Option<String>, seconds: f64) -> Result<
                     return; // metadata-only buffer (e.g. cursor update)
                 }
                 let h = sample_hash(&bytes[..len]);
-                if st.last_hash == Some(h) {
+                let dup = st.last_hash == Some(h);
+                if dup {
                     st.dups += 1;
                 } else {
                     st.unique.push(now);
                 }
                 st.last_hash = Some(h);
+                // Only new content goes to the presenter: lsfg-vk would otherwise
+                // "interpolate" between two identical frames.
+                if let (false, Some(sink), Some((w, hgt, _))) = (dup, sink_proc.as_ref(), st.format.as_ref()) {
+                    let (w, hgt) = (*w, *hgt);
+                    let stride = match chunk_stride {
+                        s if s > 0 => s as u32,
+                        _ => w * 4,
+                    };
+                    drop(st);
+                    sink.frame(w, hgt, stride, &bytes[..len]);
+                }
             }
         })
         .register()
@@ -199,8 +220,15 @@ pub fn run(fd: Option<OwnedFd>, target: Option<String>, seconds: f64) -> Result<
     let started = Instant::now();
     let ml = mainloop.clone();
     let s_tick = stats.clone();
+    let sink_tick = sink.clone();
     let timer = mainloop.loop_().add_timer(move |_| {
-        println!("{}", s_tick.borrow_mut().report());
+        let mut line = s_tick.borrow_mut().report();
+        if let (Some(sink), Some(obj)) = (sink_tick.as_ref(), line.as_object_mut()) {
+            if let Some(extra) = sink.stats().as_object() {
+                obj.extend(extra.clone());
+            }
+        }
+        println!("{line}");
         if seconds > 0.0 && started.elapsed().as_secs_f64() >= seconds {
             ml.quit();
         }
