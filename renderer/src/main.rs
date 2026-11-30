@@ -34,10 +34,11 @@ struct Args {
     dmabuf: bool,
     filter: String,
     sharpness: f32,
+    ctl_fd: Option<i32>,
 }
 
 fn parse_args() -> Result<Args> {
-    let mut args = Args { pw_fd: None, target: None, seconds: 0.0, present: false, gpu: None, dmabuf: true, filter: "off".into(), sharpness: 0.5 };
+    let mut args = Args { pw_fd: None, target: None, seconds: 0.0, present: false, gpu: None, dmabuf: true, filter: "off".into(), sharpness: 0.5, ctl_fd: None };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut value = || it.next().with_context(|| format!("{a} needs a value"));
@@ -50,6 +51,7 @@ fn parse_args() -> Result<Args> {
             "--no-dmabuf" => args.dmabuf = false,
             "--filter" => args.filter = value()?,
             "--sharpness" => args.sharpness = value()?.parse().context("--sharpness")?,
+            "--ctl-fd" => args.ctl_fd = Some(value()?.parse().context("--ctl-fd")?),
             "--probe-system" => {
                 println!("{}", probe_system());
                 std::process::exit(0);
@@ -75,10 +77,69 @@ fn main() -> Result<()> {
     }
     let quit = Arc::new(AtomicBool::new(false));
     spawn_control(presenter.as_ref().map(|p| p.control()), quit.clone());
+    // A new window cast (reconnect after a resize or a stuck stream) arrives on
+    // the control socket: only the capture restarts, the overlay keeps showing
+    // the last frame and lsfg-vk keeps running, so there is no visible stop.
+    let next_stream: NextStream = Arc::new(std::sync::Mutex::new(None));
+    if let Some(ctl) = args.ctl_fd {
+        // SAFETY: inherited from the parent for us alone, like --pw-fd.
+        spawn_stream_listener(unsafe { OwnedFd::from_raw_fd(ctl) }, next_stream.clone(), quit.clone());
+    }
     let sink = presenter.clone().map(|p| p as Rc<dyn capture::FrameSink>);
-    let result = capture::run(fd, args.target, args.seconds, sink, args.dmabuf, quit);
+    let (mut fd, mut target) = (fd, args.target);
+    let result = loop {
+        let r = capture::run(fd, target, args.seconds, sink.clone(), args.dmabuf, quit.clone());
+        match next_stream.lock().unwrap().take() {
+            Some((new_fd, new_target)) if r.is_ok() => {
+                eprintln!("[renderer] switching to a new window cast (target {new_target:?})");
+                quit.store(false, Ordering::Relaxed);
+                (fd, target) = (Some(new_fd), new_target);
+            }
+            _ => break r,
+        }
+    };
     drop(presenter); // stops the present loop and tears the overlay down
     result
+}
+
+type NextStream = Arc<std::sync::Mutex<Option<(OwnedFd, Option<String>)>>>;
+
+/// Control socket (SOCK_SEQPACKET): `{"cmd": "stream", "target": "<serial>"}`
+/// with the new PipeWire remote fd attached (SCM_RIGHTS).
+fn spawn_stream_listener(sock: OwnedFd, next: NextStream, quit: Arc<AtomicBool>) {
+    use std::os::fd::AsRawFd;
+    std::thread::spawn(move || loop {
+        let mut data = [0u8; 1024];
+        let mut cmsg = [0u8; 64]; // CMSG_SPACE(sizeof(int)) with room to spare
+        let mut iov = libc::iovec { iov_base: data.as_mut_ptr().cast(), iov_len: data.len() };
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cmsg.as_mut_ptr().cast();
+        msg.msg_controllen = cmsg.len() as _;
+        let n = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) };
+        if n <= 0 {
+            return; // backend gone
+        }
+        let mut fd = None;
+        unsafe {
+            let mut c = libc::CMSG_FIRSTHDR(&msg);
+            while !c.is_null() {
+                if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
+                    fd = Some(OwnedFd::from_raw_fd(std::ptr::read_unaligned(libc::CMSG_DATA(c) as *const i32)));
+                }
+                c = libc::CMSG_NXTHDR(&msg, c);
+            }
+        }
+        let cmd: serde_json::Value = serde_json::from_slice(&data[..n as usize]).unwrap_or_default();
+        match (cmd["cmd"].as_str(), fd) {
+            (Some("stream"), Some(fd)) => {
+                *next.lock().unwrap() = Some((fd, cmd["target"].as_str().map(String::from)));
+                quit.store(true, Ordering::Relaxed); // ends the current capture loop
+            }
+            _ => eprintln!("[renderer] bad control message"),
+        }
+    });
 }
 
 /// What the doctor needs and only a Vulkan/Wayland client can tell: the Vulkan

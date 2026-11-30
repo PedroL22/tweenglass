@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::Sender;
@@ -28,6 +28,8 @@ pub struct Options<'a> {
 pub struct Renderer {
     child: Child,
     stdin: Option<ChildStdin>,
+    /// SOCK_SEQPACKET to the renderer: hands over a new window cast (fd) without restarting it
+    ctl: OwnedFd,
     /// buffer attaches of the busiest surface (the overlay), for the output fps
     presents: Arc<Mutex<VecDeque<Instant>>>,
     hud_sent: Option<String>,
@@ -36,8 +38,16 @@ pub struct Renderer {
 impl Renderer {
     pub fn start(exe: &Path, fd: OwnedFd, serial: Option<u64>, opt: Options, tx: Sender<Event>, generation: u64) -> Result<Self> {
         let raw = fd.as_raw_fd();
+        let mut pair = [0i32; 2];
+        if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, pair.as_mut_ptr()) } != 0 {
+            anyhow::bail!("socketpair: {}", std::io::Error::last_os_error());
+        }
+        // SAFETY: socketpair just created both descriptors for us.
+        let (ctl, child_ctl) = unsafe { (OwnedFd::from_raw_fd(pair[0]), OwnedFd::from_raw_fd(pair[1])) };
+        let child_raw = child_ctl.as_raw_fd();
         let mut cmd = Command::new(exe);
-        cmd.args(["--pw-fd", &raw.to_string(), "--present", "--filter", opt.filter, "--sharpness", &opt.sharpness.to_string()]);
+        cmd.args(["--pw-fd", &raw.to_string(), "--ctl-fd", &child_raw.to_string(), "--present", "--filter", opt.filter,
+                  "--sharpness", &opt.sharpness.to_string()]);
         if let Some(s) = serial {
             cmd.args(["--target", &s.to_string()]);
         }
@@ -49,18 +59,21 @@ impl Renderer {
         }
         cmd.envs(opt.env).env("WAYLAND_DEBUG", "client");
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        // Hand the PipeWire fd over: clear CLOEXEC in the child only.
+        // Hand the PipeWire fd and the control socket over: clear CLOEXEC in the child only.
         unsafe {
             use std::os::unix::process::CommandExt;
             cmd.pre_exec(move || {
-                let flags = libc::fcntl(raw, libc::F_GETFD);
-                libc::fcntl(raw, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+                for f in [raw, child_raw] {
+                    let flags = libc::fcntl(f, libc::F_GETFD);
+                    libc::fcntl(f, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+                }
                 Ok(())
             });
         }
         eprintln!("[backend] renderer: {exe:?} {:?}", cmd.get_args().collect::<Vec<_>>());
         let mut child = cmd.spawn().context("start tweenglass-renderer")?;
         drop(fd); // the renderer owns the PipeWire connection now
+        drop(child_ctl);
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
         let presents = Arc::new(Mutex::new(VecDeque::with_capacity(1024)));
@@ -125,7 +138,7 @@ impl Renderer {
         });
 
         let stdin = child.stdin.take();
-        Ok(Self { child, stdin, presents, hud_sent: None })
+        Ok(Self { child, stdin, ctl, presents, hud_sent: None })
     }
 
     fn send(&mut self, v: Value) {
@@ -134,6 +147,31 @@ impl Renderer {
                 self.stdin = None;
             }
         }
+    }
+
+    /// Switch the running renderer to a new window cast. The overlay keeps the
+    /// last frame on screen and lsfg-vk keeps running: no visible stop.
+    pub fn swap_stream(&self, fd: OwnedFd, serial: Option<u64>) -> Result<()> {
+        let body = json!({"cmd": "stream", "target": serial.map(|s| s.to_string())}).to_string();
+        let mut iov = libc::iovec { iov_base: body.as_ptr() as *mut _, iov_len: body.len() };
+        let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<i32>() as u32) } as usize;
+        let mut cbuf = vec![0u8; space];
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cbuf.as_mut_ptr().cast();
+        msg.msg_controllen = space as _;
+        unsafe {
+            let c = libc::CMSG_FIRSTHDR(&msg);
+            (*c).cmsg_level = libc::SOL_SOCKET;
+            (*c).cmsg_type = libc::SCM_RIGHTS;
+            (*c).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<i32>() as u32) as _;
+            std::ptr::write_unaligned(libc::CMSG_DATA(c) as *mut i32, fd.as_raw_fd());
+            if libc::sendmsg(self.ctl.as_raw_fd(), &msg, libc::MSG_NOSIGNAL) < 0 {
+                anyhow::bail!("hand the new stream to the renderer: {}", std::io::Error::last_os_error());
+            }
+        }
+        Ok(()) // `fd` closes here: the renderer has its own copy
     }
 
     pub fn set_hud(&mut self, text: &str) {

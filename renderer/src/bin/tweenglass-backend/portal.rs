@@ -151,8 +151,17 @@ impl Portal {
 
     pub fn close_session(&mut self) {
         if let Some(session) = self.session.take() {
-            let _ = self.conn.call_method(Some(BUS), &session, Some("org.freedesktop.portal.Session"), "Close", &());
+            self.close(session);
         }
+    }
+
+    /// Detach the current session (to close it later, after a replacement started).
+    pub fn take_session(&mut self) -> Option<OwnedObjectPath> {
+        self.session.take()
+    }
+
+    pub fn close(&self, session: OwnedObjectPath) {
+        let _ = self.conn.call_method(Some(BUS), &session, Some("org.freedesktop.portal.Session"), "Close", &());
     }
 }
 

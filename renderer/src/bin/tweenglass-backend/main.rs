@@ -249,19 +249,41 @@ impl App {
         self.portal.close_session();
     }
 
+    /// Reopen the window cast (resize, stuck stream). The new stream goes to the
+    /// running renderer, so the overlay and lsfg-vk never stop; the old portal
+    /// session is closed once the new one is live.
     fn restart(&mut self) {
         if !self.active {
             return;
         }
         self.restarts += 1;
         let t = Instant::now();
-        self.teardown_stream();
+        self.restart_at = None;
+        let old = self.portal.take_session();
         // token returned by the previous Start: same window, no dialog
-        match self.build(None) {
-            Ok(()) => eprintln!("[backend] stream reconnected in {} ms (#{})", t.elapsed().as_millis(), self.restarts),
+        let swapped = match (self.portal.start_window_cast(None), self.renderer.as_ref()) {
+            (Ok(cast), Some(r)) => r.swap_stream(cast.fd, cast.serial),
+            (Ok(_), None) => Err(anyhow!("no renderer")),
+            (Err(e), _) => Err(e),
+        };
+        if let Some(s) = old {
+            self.portal.close(s);
+        }
+        match swapped {
+            Ok(()) => {
+                self.stream_t0 = Instant::now();
+                self.stats = Value::Null;
+                self.per_second.clear();
+                self.size = None;
+                eprintln!("[backend] stream reconnected in {} ms (#{})", t.elapsed().as_millis(), self.restarts);
+            }
             Err(e) => {
-                eprintln!("[backend] reconnect failed: {e:#}");
-                self.deactivate("reconnect failed", false);
+                eprintln!("[backend] seamless reconnect failed ({e:#}); restarting the renderer");
+                self.teardown_stream();
+                if let Err(e) = self.build(None) {
+                    eprintln!("[backend] reconnect failed: {e:#}");
+                    self.deactivate("reconnect failed", false);
+                }
             }
         }
     }
@@ -551,10 +573,9 @@ impl App {
     }
 
     /// KWin sometimes settles into sending only part of a window cast's frames
-    /// (a 60 fps video at exactly 30, or a steady 36-45, for the whole session).
-    /// A fresh portal session often comes back at the full rate. 32-47 fps
-    /// matches no real video rate: retry up to 3x. A clean 30 looks exactly like
-    /// a real 30 fps video, so retry it once (twice if this window was seen at ~60).
+    /// (a 60 fps video at exactly 30, or a steady 36-45 after running at 60).
+    /// A fresh portal session often comes back at the full rate; it goes to the
+    /// running renderer, so retrying costs no visible stop. See half_rate_verdict.
     fn half_rate_watch(&mut self) {
         if !self.active || self.renderer.is_none() || self.restart_at.is_some() {
             return;
@@ -611,8 +632,9 @@ enum Verdict {
 }
 
 /// `per_second`: delivered frames in each of the last 4 seconds; `gap`: median
-/// frame interval (s). 32-47 fps matches no real video rate (24/25/30/48/50/60);
-/// a clean 30 looks exactly like a 30 fps video, so it gets fewer retries.
+/// frame interval (s). A steady 31-48 counts only after the window was seen at
+/// full rate; a clean 30 looks exactly like a 30 fps video, so it gets one retry
+/// (two after a full-rate period).
 fn half_rate_verdict(per_second: &[u64], gap: f64, seen_full: bool) -> Verdict {
     let sum: u64 = per_second.iter().sum();
     if per_second.len() < 4 || sum < 20 {
@@ -625,7 +647,13 @@ fn half_rate_verdict(per_second: &[u64], gap: f64, seen_full: bool) -> Verdict {
         return Verdict::Fine; // fluctuating: the app's own pace, not a stuck capture
     }
     if per_second.iter().all(|r| (31..=48).contains(r)) {
-        Verdict::Stuck { limit: 3 }
+        // Only a drop from full rate is KWin's degradation; starting there is
+        // the app's own pace (YouTube in Chrome can deliver ~36-44 fps).
+        if seen_full {
+            Verdict::Stuck { limit: 2 }
+        } else {
+            Verdict::Fine
+        }
     } else if per_second.iter().all(|r| (27..=32).contains(r)) && (0.030..=0.0367).contains(&gap) {
         Verdict::Stuck { limit: if seen_full { 2 } else { 1 } }
     } else {
@@ -774,8 +802,10 @@ mod tests {
         // KWin's lock at exactly 30 (seen on Plasma 6.8): one retry, two if we saw ~60 before
         assert_eq!(half_rate_verdict(&[30, 30, 30, 30], 0.0333, false), Verdict::Stuck { limit: 1 });
         assert_eq!(half_rate_verdict(&[30, 30, 30, 30], 0.0333, true), Verdict::Stuck { limit: 2 });
-        // the degraded 36-45 fps states from the user's log: up to 3 retries
-        assert_eq!(half_rate_verdict(&[41, 40, 42, 41], 0.024, false), Verdict::Stuck { limit: 3 });
+        // a steady ~40 after running at 60: KWin degraded the cast, 2 retries
+        assert_eq!(half_rate_verdict(&[41, 40, 42, 41], 0.024, true), Verdict::Stuck { limit: 2 });
+        // ~36-44 from the start (YouTube in Chrome, the user's 2026-11-30 log): leave it alone
+        assert_eq!(half_rate_verdict(&[36, 37, 36, 36], 0.027, false), Verdict::Fine);
         // YouTube in Chrome dips for a second (53 -> 37): still full rate on average, no reconnect
         assert_eq!(half_rate_verdict(&[53, 37, 54, 52], 0.019, false), Verdict::Full);
         // a deeper dip: fluctuating, the app's own pace, no reconnect
