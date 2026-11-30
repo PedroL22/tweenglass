@@ -50,7 +50,9 @@ export function useBackend(): BackendView {
   useEffect(() => {
     let alive = true;
     void window.tweenglass.snapshot().then((s) => {
-      if (alive) setSnap(s);
+      if (!alive) return;
+      setSnap(s);
+      if (s.backendError) setError(s.backendError);
     });
     const off = window.tweenglass.onEvent((ev) => {
       if (ev.type === "error") {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! PipeWire window capture: negotiate BGRx/BGRA video (linear dma-buf first,
 //! shared memory as the fallback), receive frames, drop repeats, and measure
-//! the cadence the same way probe.py does (delivered vs unique fps).
+//! the cadence (delivered vs unique fps).
 
 use anyhow::{Context, Result};
 use pipewire as pw;

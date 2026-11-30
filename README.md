@@ -3,10 +3,10 @@
 **Frame generation for any window on Linux.** Watch a 24/30 fps video (Netflix, YouTube, any player) at 48–120 fps, in the style of Lossless Scaling on Windows.
 
 > [!WARNING]
-> **Tested only on CachyOS with KDE Plasma 6.8 (Wayland)**, on one laptop: an NVIDIA RTX 3050 Laptop GPU plus an Intel iGPU, with a 1920×1080 @ 120 Hz screen at 120% scale.
+> **Tested only on CachyOS with KDE Plasma 6.8 (Wayland)**, on one laptop: an NVIDIA RTX 3050 Laptop GPU plus an Intel iGPU, with its 1920×1080 @ 120 Hz screen (120% scale) and an external 2560×1440 @ 180 Hz monitor (130% scale).
 > Other distributions, desktops and GPUs have **not been tested**. Some parts are KDE-only today: the global shortcut, picking a window without a dialog, and the window list. Expect rough edges anywhere else, and please open an issue with what you find.
 
-> Status: **alpha**. The current engine is the Phase 0 Python/GStreamer prototype (`tools/phase0/`). A Rust renderer is planned (see [`docs/plan.md`](docs/plan.md)).
+> Status: **alpha**. The engine is written in Rust (`renderer/`): the backend the app talks to and the renderer that captures, filters and presents (see [`docs/plan.md`](docs/plan.md)).
 
 ## What it does
 
@@ -33,9 +33,9 @@ the window's audio ─► PipeWire delay (= video latency) ─► your speakers/
 - Linux, Wayland session, **KDE Plasma 6** (the only tested desktop).
 - [lsfg-vk](https://github.com/PancakeTAS/lsfg-vk) installed, and **Lossless Scaling** owned and installed through Steam. Any Steam library folder works.
 - A Vulkan GPU. On hybrid laptops the overlay runs on the dedicated GPU.
-- [Rust](https://rustup.rs) to build the renderer (capture, overlay and filters, `renderer/`). It needs the PipeWire headers and clang at build time.
-- `python-gobject` and GStreamer 1.24+ with `pipewiresrc` (gst-plugins-base/good/bad), for the orchestrator (portal, shortcuts, A/V sync). Without the Rust renderer, TweenGlass falls back to a slower Python presenter that also needs `gtk4` and `gtk4-layer-shell`.
-- PipeWire with `pw-loopback`, `pw-metadata` and `pactl` (for A/V sync).
+- A compositor with wlr-layer-shell (KDE Plasma has it), xdg-desktop-portal with ScreenCast, and PipeWire.
+- [Rust](https://rustup.rs) to build the engine (`renderer/`). It needs the PipeWire headers and clang at build time.
+- PipeWire with `pw-loopback`, `pw-metadata` and `pactl` (for A/V sync), and `notify-send` for the shortcut notifications.
 - [Bun](https://bun.sh) (or npm) to build the app.
 
 TweenGlass does **not** include lsfg-vk or any Lossless Scaling file. It detects and uses what you installed.
@@ -45,7 +45,7 @@ TweenGlass does **not** include lsfg-vk or any Lossless Scaling file. It detects
 ```sh
 git clone https://github.com/PedroL22/tweenglass
 cd tweenglass/renderer
-cargo build --release                       # the renderer (Diagnostics shows whether it was found)
+cargo build --release                       # tweenglass-backend + tweenglass-renderer
 cd ../app
 bun install
 bun run build
@@ -96,7 +96,6 @@ Filters run on the GPU that presents the overlay, as Vulkan shaders, between the
 
 - Upscalers only change the image when the window is **smaller than the screen**. On fullscreen video they work as sharpening, or do nothing.
 - A smaller window is stretched to the screen, but clicks still go to the real (small) window below. That is fine for video or keyboard-driven games, not for mouse use.
-- With the Python presenter (no Rust renderer built) filters run in OpenGL on the iGPU instead and are slow: at 1440p they cut 60 fps video to ~15 fps.
 - Not available: **LS1** (closed-source, part of Lossless Scaling itself), and not yet: NIS, Anime4K, xBR.
 
 ### Games?
@@ -114,10 +113,11 @@ Filters run on the GPU that presents the overlay, as Vulkan shaders, between the
 
 ## Development
 
-- `cd app && bun run dev`: the UI with hot reload. It drives the backend (`tools/phase0/probe.py --ipc`) over JSON lines on stdio. The protocol is in [`app/src/shared/protocol.ts`](app/src/shared/protocol.ts).
-- The backend hands each window cast to the Rust renderer (`renderer/`, JSON lines on its stdin/stdout, see `renderer/src/main.rs`); `--renderer python` forces the old presenter. Filter shaders are generated from `tools/phase0/filters.py` by `renderer/shaders/gen.py` (needs `glslc`); the SPIR-V is committed.
+- `cd app && bun run dev`: the UI with hot reload. It drives the backend (`renderer/target/release/tweenglass-backend --ipc`, or `$TWEENGLASS_BACKEND`) over JSON lines on stdio. The protocol is in [`app/src/shared/protocol.ts`](app/src/shared/protocol.ts).
+- The backend (`renderer/src/bin/tweenglass-backend/`: portal, KWin scripts, A/V sync, diagnostics) runs one `tweenglass-renderer` per window cast (`renderer/src/`: PipeWire capture, Vulkan overlay, filters, fps counter; JSON lines on its stdin/stdout). `cargo test` runs the unit tests.
+- Filter shaders are generated from `renderer/shaders/filters.py` by `renderer/shaders/gen.py` (needs `glslc`); the SPIR-V is committed.
 - Settings are stored in `~/.config/TweenGlass/settings.json`, and the log in `~/.config/TweenGlass/tweenglass.log`.
-- The backend also runs on its own: `/usr/bin/python3 tools/phase0/probe.py --multiplier 2 [--filter fsr]`. Use `Ctrl+Alt+S` to toggle and `Meta+Alt+Q` to quit; see `--help`.
+- The backend also runs on its own: `renderer/target/release/tweenglass-backend --multiplier 2 [--filter fsr]`. Use `Ctrl+Alt+S` to toggle and `Meta+Alt+Q` to quit; see `--help`.
 - Measurements and findings are in [`docs/phase0-results.md`](docs/phase0-results.md), and the roadmap in [`docs/plan.md`](docs/plan.md).
 
 ## License

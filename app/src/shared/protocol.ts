@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // JSON-over-stdio protocol between the UI and the capture backend
-// (tools/phase0/probe.py --ipc). One JSON object per line in each direction.
+// (renderer/: tweenglass-backend --ipc). One JSON object per line in each direction.
 
 export const FILTERS = ["off", "fsr", "sgsr", "bcas", "bicubic", "sharp_bilinear", "integer", "nearest"] as const;
 export type FilterId = (typeof FILTERS)[number];
@@ -64,7 +64,7 @@ export interface Checks {
   layer_shell: boolean;
   pipewire_capture: boolean;
   display: { width: number; height: number; hz: number } | null;
-  /** path of the built Rust renderer, null when only the Python presenter is available */
+  /** path of the renderer binary (null: not built) */
   renderer: string | null;
 }
 
@@ -75,7 +75,7 @@ export interface StateEvent {
   target: { app_id: string | null; title: string | null } | null;
   settings: Settings;
   /** presenter in use while active */
-  renderer?: "rust" | "python" | null;
+  renderer?: "rust" | null;
 }
 
 export interface ReadyEvent {
@@ -101,7 +101,7 @@ export interface StatsEvent {
   capture_mode: "gpu" | "memory";
   /** GPU capture was requested but KWin or the GPU can't do it (this session) */
   gpu_capture_unavailable: boolean;
-  renderer?: "rust" | "python";
+  renderer?: "rust";
 }
 
 export type BackendEvent =
@@ -132,6 +132,8 @@ export interface Snapshot {
   windows: WindowInfo[];
   settings: Settings;
   backendAlive: boolean;
+  /** last error while the backend isn't running (e.g. not built), shown on open */
+  backendError?: string | null;
 }
 
 export interface TweenGlassApi {

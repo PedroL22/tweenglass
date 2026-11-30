@@ -69,6 +69,7 @@ function onBackendEvent(ev: BackendEvent): void {
   switch (ev.type) {
     case "hello":
       snapshot.backendAlive = true;
+      snapshot.backendError = null;
       // The settings tab needs the GPU list and display refresh rate too, not
       // only the doctor tab (which unmounts while hidden).
       backend.send({ cmd: "checks" });
@@ -97,6 +98,7 @@ function onBackendEvent(ev: BackendEvent): void {
     }
     case "error":
       log(`[backend:error] ${ev.message}`);
+      if (!snapshot.backendAlive) snapshot.backendError = ev.message; // e.g. sent before the window existed
       break;
     case "backend-exit":
       snapshot.backendAlive = false;

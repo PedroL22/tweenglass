@@ -183,7 +183,7 @@ mod tests {
 
     #[test]
     fn payload_matches_the_python_serialiser() {
-        // bytes produced by probe.py's forge_window_token for ("mpv", "Ab")
+        // bytes the phase-0 Python probe produced for ("mpv", "Ab"), which KDE accepted
         let expected: Vec<u8> = [
             &[0, 0, 0, 1][..],
             &[0, 0, 0, 14], &"windows".encode_utf16().flat_map(|u| u.to_be_bytes()).collect::<Vec<u8>>(),

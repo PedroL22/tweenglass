@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! TweenGlass backend: the orchestrator the UI talks to (it replaces
-//! tools/phase0/probe.py). Same command line and JSON-lines protocol:
+//! TweenGlass backend: the orchestrator the UI talks to (it replaced the
+//! phase-0 Python probe, keeping its command line and JSON-lines protocol):
 //! events on stdout (hello, ready, state, stats, windows, checks, error),
 //! commands on stdin (list_windows, activate, deactivate, set, checks, state,
 //! quit). Logs on stderr.
@@ -105,7 +105,7 @@ fn parse_args() -> Result<Settings> {
                 let _ = std::fs::remove_file(util::token_file());
             }
             "--renderer" => {
-                v()?; // accepted for compatibility with probe.py: this backend always uses the Rust renderer
+                v()?; // accepted for compatibility with the phase-0 probe: there is one renderer now
             }
             "-h" | "--help" => {
                 eprintln!(

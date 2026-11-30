@@ -2,7 +2,7 @@
 //! Scaling/sharpening filters as fullscreen fragment passes on the presenting
 //! GPU (the GL versions ran on the iGPU and cost 60–95 ms per 1440p frame
 //! under KWin's load, mostly uploads/downloads). Shaders are generated from
-//! tools/phase0/filters.py by shaders/gen.py.
+//! shaders/filters.py by shaders/gen.py.
 //!
 //! pass 1: source -> target size, letterboxed (black bars drawn by the shader)
 //! pass 2 (fsr, bcas): sharpening at target size, from an intermediate image

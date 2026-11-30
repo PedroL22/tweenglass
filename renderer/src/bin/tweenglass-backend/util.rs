@@ -13,7 +13,7 @@ pub fn state_dir() -> PathBuf {
     std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".local/state")).join("tweenglass")
 }
 
-/// The portal restore token of the last picked window (shared with the Python backend).
+/// The portal restore token of the last picked window (same file the phase-0 probe used).
 pub fn token_file() -> PathBuf {
     state_dir().join("phase0-restore-token")
 }

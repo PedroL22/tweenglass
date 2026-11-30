@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! TweenGlass renderer (Rust) — stage A, milestone 1: window capture.
+//! TweenGlass renderer: the frame path for one window cast.
 //!
-//! The Python orchestrator (tools/phase0/probe.py) opens the xdg-desktop-portal
-//! ScreenCast session (KDE restore-token tricks, shortcuts, audio sync, UI IPC)
-//! and hands us the PipeWire remote fd plus the window's node serial. This
-//! binary owns the frame path: capture now; Vulkan overlay, dma-buf import and
-//! filters on the presenting GPU in the next milestones.
+//! The backend (tweenglass-backend) opens the xdg-desktop-portal ScreenCast
+//! session (KDE restore-token tricks, shortcuts, audio sync, UI IPC) and hands
+//! us the PipeWire remote fd plus the window's node serial. We capture it
+//! (dma-buf or shared memory), filter it and present it in a click-through
+//! Vulkan overlay on the presenting GPU, where lsfg-vk interpolates.
 //!
 //! Protocol, one JSON object per line:
 //! * stdout: `{"type": "stats", ...}` every second, `{"type": "format", ...}`

@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""TweenGlass scaling / sharpening filters (GLSL for GStreamer's glshader).
+"""TweenGlass scaling / sharpening filters: the GLSL source of the renderer's
+filter passes. renderer/shaders/gen.py turns it into Vulkan SPIR-V.
 
-Each filter is one or two fragment-shader passes run on the GPU between the
-capture and the presenter:
+Each filter is one or two fragment-shader passes run on the presenting GPU
+between the capture and frame generation:
 
   pass 1 (scale): source size -> canvas size, letterboxed (aspect kept)
   pass 2 (optional, canvas size): sharpening
@@ -372,48 +373,3 @@ def _passes(filter_id: str) -> list[str]:
     if filter_id == "sgsr":
         return [scale + _SGSR]
     raise ValueError(f"unknown filter {filter_id!r}")
-
-
-def gl_chain(filter_id: str, canvas: tuple[int, int]) -> str:
-    """gst-launch fragment: raw video in -> filtered canvas-sized frames in system
-    memory, BGRA byte order (caps say RGBA)."""
-    w, h = canvas
-    shaders = passes(filter_id)
-    chain = ("glupload ! glcolorconvert ! video/x-raw(memory:GLMemory),format=RGBA ! "
-             f"glshader name=tgf0 ! video/x-raw(memory:GLMemory),width={w},height={h},pixel-aspect-ratio=1/1 ! ")
-    for n in range(1, len(shaders)):
-        chain += f"glshader name=tgf{n} ! "
-    # NOTE: labelled RGBA, bytes are BGRA (see _OUT_BGR).
-    chain += "gldownload ! video/x-raw,format=RGBA"
-    return chain
-
-
-def configure(pipe, Gst, filter_id: str, canvas: tuple[int, int], sharpness: float) -> None:
-    """Load the shaders and keep the uniforms in sync with the source size."""
-    shaders = passes(filter_id)
-    elems = [pipe.get_by_name(f"tgf{n}") for n in range(len(shaders))]
-    state = {"in": (canvas[0], canvas[1])}
-
-    def apply():
-        iw, ih = state["in"]
-        u = Gst.Structure.new_from_string(
-            f"uniforms, in_w=(float){iw}, in_h=(float){ih}, out_w=(float){canvas[0]}, "
-            f"out_h=(float){canvas[1]}, sharpness=(float){max(0.0, min(1.0, sharpness))}")
-        for e in elems:
-            e.set_property("uniforms", u)
-
-    for e, src in zip(elems, shaders):
-        e.set_property("fragment", src)
-    apply()
-
-    def on_caps(_pad, info):
-        ev = info.get_event()
-        if ev.type == Gst.EventType.CAPS:
-            st = ev.parse_caps().get_structure(0)
-            size = (st.get_value("width"), st.get_value("height"))
-            if size != state["in"]:
-                state["in"] = size
-                apply()
-        return Gst.PadProbeReturn.OK
-
-    elems[0].get_static_pad("sink").add_probe(Gst.PadProbeType.EVENT_DOWNSTREAM, on_caps)

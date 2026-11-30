@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Spawns and supervises the capture backend (JSON lines over stdio): the Rust
-// tweenglass-backend when it's built, else the Python one (tools/phase0/probe.py).
+// Spawns and supervises the backend (renderer/: tweenglass-backend, JSON lines over stdio).
 
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -10,22 +9,8 @@ import type { BackendCommand, BackendEvent, Settings } from "../shared/protocol"
 
 export function backendScript(appPath: string): string {
   if (process.env.TWEENGLASS_BACKEND) return process.env.TWEENGLASS_BACKEND;
-  // Development layout: <repo>/app (this Electron app), <repo>/renderer and <repo>/tools/phase0.
-  const rust = resolve(appPath, "..", "renderer", "target", "release", "tweenglass-backend");
-  if (existsSync(rust)) return rust;
-  return resolve(appPath, "..", "tools", "phase0", "probe.py");
-}
-
-/** Python scripts run with the system Python; anything else is an executable. */
-function command(script: string, args: string[]): [string, string[]] {
-  return script.endsWith(".py") ? [pythonExe(), [script, ...args]] : [script, args];
-}
-
-function pythonExe(): string {
-  // The backend needs the system Python (python-gobject, GStreamer bindings),
-  // never a project venv that may be first on PATH.
-  for (const p of ["/usr/bin/python3", "/usr/local/bin/python3"]) if (existsSync(p)) return p;
-  return "python3";
+  // Development layout: <repo>/app (this Electron app) and <repo>/renderer (cargo build --release).
+  return resolve(appPath, "..", "renderer", "target", "release", "tweenglass-backend");
 }
 
 export function settingsArgs(s: Settings): string[] {
@@ -63,14 +48,23 @@ export class Backend {
   start(): void {
     if (this.alive) return;
     this.stopping = false;
-    const [exe, args] = command(this.script, ["--ipc", ...settingsArgs(this.getSettings())]);
-    this.log(`spawn ${exe} ${args.join(" ")}`);
-    const proc = spawn(exe, args, {
+    if (!existsSync(this.script)) {
+      this.log(`backend not found: ${this.script}`);
+      this.onEvent({
+        type: "error",
+        message: `The TweenGlass backend isn't built (${this.script}). Run "cargo build --release" in renderer/.`,
+      });
+      return;
+    }
+    const args = ["--ipc", ...settingsArgs(this.getSettings())];
+    this.log(`spawn ${this.script} ${args.join(" ")}`);
+    const proc = spawn(this.script, args, {
       cwd: join(this.script, ".."),
-      env: { ...process.env, PYTHONUNBUFFERED: "1" },
+      env: process.env,
       stdio: ["pipe", "pipe", "pipe"],
     });
     this.proc = proc;
+    proc.on("error", (e) => this.log(`backend failed to start: ${e.message}`));
 
     createInterface({ input: proc.stdout }).on("line", (line) => {
       if (!line.trim()) return;
