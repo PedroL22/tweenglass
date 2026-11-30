@@ -563,26 +563,17 @@ impl App {
             return;
         }
         let ps: Vec<u64> = self.per_second.iter().rev().take(4).copied().collect();
-        if ps.iter().sum::<u64>() < 20 {
-            return; // paused / static window
-        }
-        let rate = ps.iter().sum::<u64>() as f64 / 4.0;
-        if rate > 48.0 {
-            self.half_rate.tries = 0;
-            self.half_rate.seen_full = true;
-            return;
-        }
-        if ps.iter().max().unwrap() - ps.iter().min().unwrap() > 6 {
-            return; // fluctuating: the app's own pace, not a stuck capture
-        }
         let gap = self.stats["interval_ms_median"].as_f64().unwrap_or(0.0) / 1000.0;
-        let limit = if ps.iter().all(|r| (31..=48).contains(r)) {
-            3
-        } else if ps.iter().all(|r| (27..=32).contains(r)) && (0.030..=0.0367).contains(&gap) {
-            if self.half_rate.seen_full { 2 } else { 1 }
-        } else {
-            return;
+        let limit = match half_rate_verdict(&ps, gap, self.half_rate.seen_full) {
+            Verdict::Full => {
+                self.half_rate.tries = 0;
+                self.half_rate.seen_full = true;
+                return;
+            }
+            Verdict::Fine => return,
+            Verdict::Stuck { limit } => limit,
         };
+        let rate = ps.iter().sum::<u64>() as f64 / 4.0;
         let spaced = self.half_rate.last.is_none_or(|l| l.elapsed() > Duration::from_secs(5));
         if self.half_rate.tries < limit && spaced {
             self.half_rate.tries += 1;
@@ -606,6 +597,39 @@ impl App {
                 self.restarts
             );
         }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Verdict {
+    /// capture at (near) full rate
+    Full,
+    /// paused, fluctuating, or a plausible content rate: leave it alone
+    Fine,
+    /// stuck below the content rate: reconnect up to `limit` times
+    Stuck { limit: u32 },
+}
+
+/// `per_second`: delivered frames in each of the last 4 seconds; `gap`: median
+/// frame interval (s). 32-47 fps matches no real video rate (24/25/30/48/50/60);
+/// a clean 30 looks exactly like a 30 fps video, so it gets fewer retries.
+fn half_rate_verdict(per_second: &[u64], gap: f64, seen_full: bool) -> Verdict {
+    let sum: u64 = per_second.iter().sum();
+    if per_second.len() < 4 || sum < 20 {
+        return Verdict::Fine; // paused / static window
+    }
+    if sum as f64 / 4.0 > 48.0 {
+        return Verdict::Full;
+    }
+    if per_second.iter().max().unwrap() - per_second.iter().min().unwrap() > 6 {
+        return Verdict::Fine; // fluctuating: the app's own pace, not a stuck capture
+    }
+    if per_second.iter().all(|r| (31..=48).contains(r)) {
+        Verdict::Stuck { limit: 3 }
+    } else if per_second.iter().all(|r| (27..=32).contains(r)) && (0.030..=0.0367).contains(&gap) {
+        Verdict::Stuck { limit: if seen_full { 2 } else { 1 } }
+    } else {
+        Verdict::Fine
     }
 }
 
@@ -737,4 +761,30 @@ fn main() -> Result<()> {
         k.close();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{half_rate_verdict, Verdict};
+
+    #[test]
+    fn half_rate_watchdog_decisions() {
+        // healthy 60 fps capture
+        assert_eq!(half_rate_verdict(&[60, 60, 59, 60], 0.0167, false), Verdict::Full);
+        // KWin's lock at exactly 30 (seen on Plasma 6.8): one retry, two if we saw ~60 before
+        assert_eq!(half_rate_verdict(&[30, 30, 30, 30], 0.0333, false), Verdict::Stuck { limit: 1 });
+        assert_eq!(half_rate_verdict(&[30, 30, 30, 30], 0.0333, true), Verdict::Stuck { limit: 2 });
+        // the degraded 36-45 fps states from the user's log: up to 3 retries
+        assert_eq!(half_rate_verdict(&[41, 40, 42, 41], 0.024, false), Verdict::Stuck { limit: 3 });
+        // YouTube in Chrome dips for a second (53 -> 37): still full rate on average, no reconnect
+        assert_eq!(half_rate_verdict(&[53, 37, 54, 52], 0.019, false), Verdict::Full);
+        // a deeper dip: fluctuating, the app's own pace, no reconnect
+        assert_eq!(half_rate_verdict(&[45, 30, 46, 44], 0.022, false), Verdict::Fine);
+        // a real 24 fps film is not "stuck"
+        assert_eq!(half_rate_verdict(&[24, 24, 24, 24], 0.0417, false), Verdict::Fine);
+        // paused video: nothing arrives
+        assert_eq!(half_rate_verdict(&[0, 1, 0, 0], 0.0, false), Verdict::Fine);
+        // not enough history yet
+        assert_eq!(half_rate_verdict(&[30, 30], 0.0333, false), Verdict::Fine);
+    }
 }
