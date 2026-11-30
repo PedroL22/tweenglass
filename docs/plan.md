@@ -11,6 +11,10 @@ Exit criteria:
 - [x] The same checks pass on the dGPU (RTX 3050 laptop), not only on the iGPU.
 
 ## Phase 1: renderer MVP (Rust)
+Started 2026-11-29 (`renderer/`), in two stages so the Python path stays the fallback until parity:
+- **Stage A — frame path in Rust.** `probe.py` keeps the KDE-specific orchestration that already works (portal with forged restore token, KWin shortcut/window scripts, A/V sync, UI IPC) and hands the PipeWire fd + node serial to `tweenglass-renderer`, which replaces GStreamer + `overlay.py`. Milestones: (1) capture ✅ 2026-11-29 — steady 60 fps from a 1440p60 window; (2) layer-shell + Vulkan presenter on the dGPU (lsfg-vk hooks it); (3) dma-buf import on the presenting GPU (mind CPU-cache coherency for system-memory buffers: the dGPU doesn't snoop); (4) filters as Vulkan shaders on the presenting GPU (GL on the iGPU costs 60–95 ms/frame at 1440p under KWin load); (5) probe.py/UI integration with the Python path as fallback.
+- **Stage B — orchestration in Rust** (portal via `ashpd`, KWin scripts, audio sync, IPC), then retire `tools/phase0`.
+
 - `ashpd` portal session with a restore token, and `pipewire-rs` stream (SHM first, then DMA-BUF import with an SHM fallback).
 - Vulkan presenter with `ash`, FIFO present, **presenting only when a new unique frame arrives**.
 - Wayland `zwlr_layer_shell_v1` overlay: fullscreen on the source's output, empty input region (click-through), native pixels under fractional scaling (`wp_fractional_scale_v1` + `wp_viewporter`).
