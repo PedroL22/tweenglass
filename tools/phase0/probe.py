@@ -84,10 +84,21 @@ def find_lossless_dll() -> Path | None:
 
 
 def lsfg_env(args) -> dict:
-    """Per-presenter lsfg-vk settings (read when the presenter starts)."""
-    return {"LSFGVK_ENV": "1", "LSFGVK_MULTIPLIER": str(args.multiplier),
-            "LSFGVK_FLOW_SCALE": str(args.flow_scale),
-            "LSFGVK_PERFORMANCE_MODE": "1" if args.performance else "0"}
+    """Per-presenter lsfg-vk settings (read when the presenter starts).
+
+    lsfg-vk parses LSFGVK_FLOW_SCALE with the process locale, and GTK switches
+    the presenter to the user's locale: under pt_BR (decimal comma) "0.5" is
+    rejected as out of range and lsfg-vk silently stays off. Numbers stay in
+    the C locale; everything else keeps the user's.
+    """
+    env = {"LSFGVK_ENV": "1", "LSFGVK_MULTIPLIER": str(args.multiplier),
+           "LSFGVK_FLOW_SCALE": str(args.flow_scale),
+           "LSFGVK_PERFORMANCE_MODE": "1" if args.performance else "0",
+           "LC_NUMERIC": "C"}
+    if os.environ.get("LC_ALL"):  # LC_ALL would override LC_NUMERIC
+        env["LANG"] = os.environ["LC_ALL"]
+        env["LC_ALL"] = ""
+    return env
 
 
 def configure_lsfg(multiplier: int, flow_scale: float, performance: bool) -> None:
