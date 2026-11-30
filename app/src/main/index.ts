@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { app, BrowserWindow, ipcMain, Menu, nativeImage, Tray } from "electron";
+import { app, BrowserWindow, ipcMain, Menu, nativeImage, nativeTheme, Tray } from "electron";
 import {
   type BackendCommand,
   type BackendEvent,
@@ -114,8 +114,12 @@ function onBackendEvent(ev: BackendEvent): void {
 const backend = new Backend(backendScript(app.getAppPath()), () => settings, onBackendEvent, log);
 
 // ---------------------------------------------------------------- tray
+// The panel follows the system color scheme (KDE publishes it through the settings portal),
+// so a light panel gets the dark glyph: the light one vanishes against it.
 function trayIcon(active: boolean) {
-  const img = nativeImage.createFromPath(join(app.getAppPath(), "resources", active ? "tray-active.png" : "tray.png"));
+  const variant = nativeTheme.shouldUseDarkColors ? "" : "-light";
+  const file = `${active ? "tray-active" : "tray"}${variant}.png`;
+  const img = nativeImage.createFromPath(join(app.getAppPath(), "resources", file));
   return img.isEmpty() ? nativeImage.createFromPath(join(app.getAppPath(), "resources", "icon.png")) : img;
 }
 
@@ -203,6 +207,7 @@ if (!app.requestSingleInstanceLock()) {
     log(`starting TweenGlass ${app.getVersion()} (backend: ${backendScript(app.getAppPath())})`);
     tray = new Tray(trayIcon(false));
     tray.on("click", showWindow);
+    nativeTheme.on("updated", updateTray);
     updateTray();
     createWindow();
     backend.start();
