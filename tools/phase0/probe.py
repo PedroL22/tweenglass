@@ -496,7 +496,7 @@ class MpvSink:
                 dq.append(now)
                 main = max(per_surface.values(), key=lambda d: sum(1 for t in d if now - t <= 1.0))
                 self.present_t = main
-            elif not line.startswith(b"[") and line.strip():
+            elif (not line.startswith(b"[") or line.startswith(b"[overlay]")) and line.strip():
                 sys.stderr.write("[presenter] " + line.decode(errors="replace"))
 
     def _writer(self):
