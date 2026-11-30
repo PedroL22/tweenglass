@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from "electron";
-import type { BackendCommand, BackendEvent, TweenGlassApi } from "../shared/protocol";
+import type { BackendCommand, BackendEvent, ThemePref, TweenGlassApi } from "../shared/protocol";
 
 const api: TweenGlassApi = {
   snapshot: () => ipcRenderer.invoke("tg:snapshot"),
@@ -12,6 +12,8 @@ const api: TweenGlassApi = {
   },
   hide: () => ipcRenderer.invoke("tg:hide"),
   quit: () => ipcRenderer.invoke("tg:quit"),
+  theme: ipcRenderer.sendSync("tg:theme") as ThemePref,
+  setTheme: (theme) => ipcRenderer.invoke("tg:set-theme", theme),
 };
 
 contextBridge.exposeInMainWorld("tweenglass", api);

@@ -8,6 +8,8 @@ import {
   DEFAULT_SETTINGS,
   type Settings,
   type Snapshot,
+  THEMES,
+  type ThemePref,
 } from "../shared/protocol";
 import { fmt, type Strings, strings } from "../shared/i18n";
 import { Backend, backendScript } from "./backend";
@@ -40,6 +42,34 @@ function saveSettings(patch: Partial<Settings>): void {
   settings = { ...settings, ...patch };
   mkdirSync(app.getPath("userData"), { recursive: true });
   writeFileSync(settingsFile(), JSON.stringify(settings, null, 2));
+}
+
+// ---------------------------------------------------------------- appearance
+// Kept out of Settings: those go to the backend, which echoes them back in "state".
+const uiFile = () => join(app.getPath("userData"), "ui.json");
+
+function loadTheme(): ThemePref {
+  try {
+    const v = JSON.parse(readFileSync(uiFile(), "utf8")).theme;
+    return THEMES.includes(v) ? v : "system";
+  } catch {
+    return "system";
+  }
+}
+
+let theme = loadTheme();
+
+function saveTheme(v: ThemePref): void {
+  theme = v;
+  mkdirSync(app.getPath("userData"), { recursive: true });
+  writeFileSync(uiFile(), JSON.stringify({ theme }, null, 2));
+  win?.setBackgroundColor(windowBackground());
+}
+
+/** Matches --background, so the window doesn't flash the other theme while it loads. */
+function windowBackground(): string {
+  const dark = theme === "dark" || (theme === "system" && nativeTheme.shouldUseDarkColors);
+  return dark ? "#16181d" : "#f9fafb";
 }
 
 // ---------------------------------------------------------------- logging
@@ -157,7 +187,7 @@ function createWindow(): void {
     minHeight: 600,
     show: false,
     title: "TweenGlass",
-    backgroundColor: "#16181d",
+    backgroundColor: windowBackground(),
     autoHideMenuBar: true,
     icon: join(app.getAppPath(), "resources", "icon.png"),
     webPreferences: {
@@ -195,6 +225,12 @@ ipcMain.handle("tg:send", (_e, cmd: BackendCommand) => {
 });
 ipcMain.handle("tg:hide", () => win?.hide());
 ipcMain.handle("tg:quit", () => app.quit());
+ipcMain.on("tg:theme", (e) => {
+  e.returnValue = theme;
+});
+ipcMain.handle("tg:set-theme", (_e, v: ThemePref) => {
+  if (THEMES.includes(v)) saveTheme(v);
+});
 
 // ---------------------------------------------------------------- lifecycle
 if (!app.requestSingleInstanceLock()) {
@@ -207,7 +243,10 @@ if (!app.requestSingleInstanceLock()) {
     log(`starting TweenGlass ${app.getVersion()} (backend: ${backendScript(app.getAppPath())})`);
     tray = new Tray(trayIcon(false));
     tray.on("click", showWindow);
-    nativeTheme.on("updated", updateTray);
+    nativeTheme.on("updated", () => {
+      updateTray();
+      win?.setBackgroundColor(windowBackground());
+    });
     updateTray();
     createWindow();
     backend.start();

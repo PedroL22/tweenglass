@@ -32,10 +32,33 @@
   --font-mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", monospace;
 }
 
-/* TweenGlass is dark-only for now: it lives next to fullscreen video. */
-:root,
-.dark {
+:root {
   --radius: 0.75rem;
+  --background: oklch(0.985 0.002 250);
+  --foreground: oklch(0.2 0.015 250);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.2 0.015 250);
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.2 0.015 250);
+  /* the dark theme's cyan is too pale on white: same hue family, darker */
+  --primary: oklch(0.55 0.12 225);
+  --primary-foreground: oklch(0.985 0 0);
+  --secondary: oklch(0.95 0.005 250);
+  --secondary-foreground: oklch(0.2 0.015 250);
+  --muted: oklch(0.95 0.005 250);
+  --muted-foreground: oklch(0.5 0.015 250);
+  --accent: oklch(0.93 0.01 250);
+  --accent-foreground: oklch(0.2 0.015 250);
+  --destructive: oklch(0.56 0.21 25);
+  --success: oklch(0.52 0.14 155);
+  --warning: oklch(0.58 0.15 65);
+  --border: oklch(0.2 0.015 250 / 11%);
+  --input: oklch(0.2 0.015 250 / 17%);
+  --ring: oklch(0.55 0.12 225 / 50%);
+  color-scheme: light;
+}
+
+.dark {
   --background: oklch(0.16 0.01 250);
   --foreground: oklch(0.97 0 0);
   --card: oklch(0.205 0.012 250);

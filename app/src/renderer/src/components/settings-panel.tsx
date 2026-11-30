@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+import { Monitor, Moon, Sun } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -11,7 +12,7 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import type { BackendView } from "@/hooks/use-backend";
 import { fmt, type Strings } from "../../../shared/i18n";
 import { recommend } from "../../../shared/recommend";
-import { FILTERS, type FilterId, SHARPNESS_FILTERS, type Settings } from "../../../shared/protocol";
+import { FILTERS, type FilterId, SHARPNESS_FILTERS, type Settings, type ThemePref } from "../../../shared/protocol";
 import { Keys } from "./status-card";
 
 function Row({ title, hint, children }: { title: string; hint?: string; children: React.ReactNode }) {
@@ -227,12 +228,56 @@ function AudioSection({ b, t }: { b: BackendView; t: Strings }) {
   );
 }
 
-export function SettingsPanel({ b, t }: { b: BackendView; t: Strings }) {
+function AppearanceSection({ t, theme, onTheme }: { t: Strings; theme: ThemePref; onTheme: (v: ThemePref) => void }) {
+  const options = [
+    { value: "system", label: t.themeSystem, Icon: Monitor },
+    { value: "light", label: t.themeLight, Icon: Sun },
+    { value: "dark", label: t.themeDark, Icon: Moon },
+  ] as const;
+  return (
+    <Section title={t.appearanceSection}>
+      <div className="space-y-2">
+        <div className="space-y-0.5">
+          <Label className="text-sm">{t.theme}</Label>
+          <p className="text-xs leading-snug text-muted-foreground">{t.themeHint}</p>
+        </div>
+        <ToggleGroup
+          type="single"
+          variant="outline"
+          size="sm"
+          className="w-full"
+          value={theme}
+          onValueChange={(v) => v && onTheme(v as ThemePref)}
+        >
+          {options.map(({ value, label, Icon }) => (
+            <ToggleGroupItem key={value} value={value} className="flex-1 gap-1.5">
+              <Icon className="size-3.5" />
+              {label}
+            </ToggleGroupItem>
+          ))}
+        </ToggleGroup>
+      </div>
+    </Section>
+  );
+}
+
+export function SettingsPanel({
+  b,
+  t,
+  theme,
+  onTheme,
+}: {
+  b: BackendView;
+  t: Strings;
+  theme: ThemePref;
+  onTheme: (v: ThemePref) => void;
+}) {
   return (
     <div className="flex flex-col gap-3">
       <FrameGenSection b={b} t={t} />
       <ImageSection b={b} t={t} />
       <AudioSection b={b} t={t} />
+      <AppearanceSection t={t} theme={theme} onTheme={onTheme} />
       <p className="px-1 text-xs text-muted-foreground">{t.appliesNextTime}</p>
     </div>
   );

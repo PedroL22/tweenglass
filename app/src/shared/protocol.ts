@@ -35,6 +35,10 @@ export const DEFAULT_SETTINGS: Settings = {
   gpu_capture: false,
 };
 
+/** UI theme. A UI-only preference: it never goes to the backend. */
+export const THEMES = ["system", "light", "dark"] as const;
+export type ThemePref = (typeof THEMES)[number];
+
 export interface WindowInfo {
   id: string;
   app_id: string;
@@ -142,4 +146,7 @@ export interface TweenGlassApi {
   onEvent(listener: (event: BackendEvent) => void): () => void;
   hide(): Promise<void>;
   quit(): Promise<void>;
+  /** saved theme, read synchronously so the first paint already uses it */
+  theme: ThemePref;
+  setTheme(theme: ThemePref): Promise<void>;
 }

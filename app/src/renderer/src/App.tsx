@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { useBackend } from "@/hooks/use-backend";
+import { useTheme } from "@/hooks/use-theme";
 import { strings } from "../../shared/i18n";
 import { DoctorPanel } from "./components/doctor-panel";
 import { SettingsPanel } from "./components/settings-panel";
@@ -17,6 +18,8 @@ const VERSION = "0.1.0";
 
 export default function App() {
   const b = useBackend();
+  // Here, not in the settings tab: that tab unmounts while hidden and "system" must keep following the desktop.
+  const [theme, setTheme] = useTheme();
   const active = b.state?.active ?? false;
 
   return (
@@ -53,7 +56,7 @@ export default function App() {
               <WindowList b={b} t={t} />
             </TabsContent>
             <TabsContent value="settings">
-              <SettingsPanel b={b} t={t} />
+              <SettingsPanel b={b} t={t} theme={theme} onTheme={setTheme} />
             </TabsContent>
             <TabsContent value="doctor">
               <DoctorPanel b={b} t={t} version={VERSION} />
