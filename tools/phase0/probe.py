@@ -390,6 +390,7 @@ def system_checks(Gst) -> dict:
         "layer_shell": any(os.path.exists(os.path.join(d, "libgtk4-layer-shell.so")) for d in libs),
         "pipewire_capture": Gst.ElementFactory.find("pipewiresrc") is not None,
         "display": monitor_mode(),
+        "renderer": str(rust_renderer()) if rust_renderer() else None,
     }
 
 
@@ -729,6 +730,166 @@ class MpvSink:
             self.in_flight.clear()
 
 
+RENDERER = Path(os.environ.get("TWEENGLASS_RENDERER")
+                or Path(__file__).resolve().parents[2] / "renderer" / "target" / "release" / "tweenglass-renderer")
+
+
+def rust_renderer() -> Path | None:
+    """The Rust renderer binary, if built (`cargo build --release` in renderer/)."""
+    return RENDERER if os.access(RENDERER, os.X_OK) else None
+
+
+class RustSink:
+    """The Rust renderer (renderer/) as the presenter: PipeWire capture, Vulkan
+    overlay on the presenting GPU and the filters in one process, one process
+    per portal stream. Same surface as MpvSink for the rest of the probe.
+
+    stdout: JSON stats/format events; stdin: filter/hud/quit commands; stderr:
+    logs plus WAYLAND_DEBUG, whose wl_surface.attach lines are the real output
+    fps (they include lsfg-vk's generated frames).
+    """
+
+    def __init__(self, args, on_format, on_died):
+        import collections
+        import threading
+        self.args = args
+        self.on_format, self.on_died = on_format, on_died
+        self.proc = None
+        self.zero_copy = False       # dma-buf capture in use (reported by the renderer)
+        self.proc_ms: float | None = None
+        self.hud_text = ""
+        self.hud_sent = None
+        self.present_t: list[float] = []
+        self.stats: dict = {}
+        self.per_second = collections.deque(maxlen=8)  # delivered frames, one entry per second
+        self.size = None
+        self.got_stats = False
+        self.closing = False
+        self.lock = threading.Lock()
+
+    def start(self, fd: int, serial) -> None:
+        import subprocess
+        import threading
+        exe = rust_renderer()
+        if exe is None:
+            raise RuntimeError(f"Rust renderer not built ({RENDERER})")
+        cmd = [str(exe), "--pw-fd", str(fd), "--present", "--filter", self.args.filter,
+               "--sharpness", str(self.args.sharpness)]
+        if serial is not None:
+            cmd += ["--target", str(serial)]
+        if self.args.gpu is not None:
+            cmd += ["--gpu", str(self.args.gpu)]
+        if not self.args.gpu_capture:
+            cmd += ["--no-dmabuf"]
+        env = dict(os.environ, **lsfg_env(self.args), WAYLAND_DEBUG="client")
+        self.closing, self.got_stats, self.size, self.hud_sent = False, False, None, None
+        self.present_t, self.stats = [], {}
+        self.per_second.clear()
+        print(f"[probe] renderer: {' '.join(cmd)}", flush=True)
+        self.proc = subprocess.Popen(cmd, pass_fds=(fd,), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, text=False, env=env)
+        os.close(fd)  # the renderer owns the PipeWire connection now
+        proc = self.proc
+        threading.Thread(target=self._stdout_reader, args=(proc,), daemon=True).start()
+        threading.Thread(target=self._stderr_reader, args=(proc,), daemon=True).start()
+        self.set_hud(self.hud_text)
+
+    def _stdout_reader(self, proc):
+        from gi.repository import GLib
+        for raw in proc.stdout:
+            try:
+                ev = json.loads(raw)
+            except ValueError:
+                continue
+            if ev.get("type") == "stats":
+                with self.lock:
+                    self.stats = ev
+                    self.per_second.append(ev.get("capture_1s", 0))
+                    self.zero_copy = ev.get("memory") == "DataType::DmaBuf"
+                    lat = ev.get("latency_ms")
+                    if lat:
+                        # The wait for KWin's render (dma-buf fence) happened before
+                        # arrival in the shared-memory model audio sync was fitted on.
+                        self.proc_ms = max(0.0, lat - (ev.get("sync_wait_ms") or 0.0))
+                    self.got_stats = True
+            elif ev.get("type") == "format":
+                size = (ev.get("width"), ev.get("height"))
+                old, self.size = self.size, size
+                if old is not None and old != size:
+                    GLib.idle_add(self.on_format, *size)
+        if not self.closing and proc is self.proc:
+            GLib.idle_add(self.on_died, self.got_stats)
+
+    _ATTACH = re.compile(rb"-> wl_surface#(\d+)\.attach\((?!nil)")
+
+    def _stderr_reader(self, proc):
+        import collections
+        per_surface: dict[bytes, collections.deque] = {}
+        for line in proc.stderr:
+            m = self._ATTACH.search(line)
+            if m:
+                now = time.monotonic()
+                dq = per_surface.setdefault(m.group(1), collections.deque(maxlen=1024))
+                dq.append(now)
+                self.present_t = max(per_surface.values(), key=lambda d: sum(1 for t in d if now - t <= 1.0))
+            elif (not line.startswith(b"[") or line.startswith(b"[renderer]")) and line.strip():
+                sys.stderr.write("[renderer] " + line.decode(errors="replace").removeprefix("[renderer] "))
+
+    def send(self, obj: dict) -> None:
+        try:
+            self.proc.stdin.write((json.dumps(obj) + "\n").encode())
+            self.proc.stdin.flush()
+        except (AttributeError, BrokenPipeError, OSError, ValueError):
+            pass
+
+    def set_hud(self, text: str) -> None:
+        self.hud_text = text
+        if self.proc is not None and text != self.hud_sent:
+            self.hud_sent = text
+            self.send({"cmd": "hud", "text": text})
+
+    def set_filter(self, name: str, sharpness: float) -> None:
+        self.send({"cmd": "filter", "name": name, "sharpness": sharpness})
+
+    def base_fps(self, window: float = 1.0) -> float:
+        return float(self.stats.get("unique") or 0.0)
+
+    def output_fps(self, window: float = 1.0) -> float:
+        now = time.monotonic()
+        return sum(1 for t in list(self.present_t)[-1024:] if now - t <= window) / window
+
+    def recent(self, window: float) -> float:
+        return float(self.stats.get("capture") or 0.0)
+
+    def capture_seconds(self) -> list[int]:
+        return list(self.per_second)
+
+    def median_gap(self) -> float:
+        return (self.stats.get("interval_ms_median") or 0.0) / 1000.0
+
+    def stop(self) -> None:
+        """End this stream's renderer (the overlay goes away with it)."""
+        proc, self.closing = self.proc, True
+        if proc is None:
+            return
+        self.send({"cmd": "quit"})
+        try:
+            proc.wait(timeout=3)
+        except Exception:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                proc.kill()
+        for f in (proc.stdin, proc.stdout, proc.stderr):
+            try:
+                f.close()
+            except Exception:
+                pass
+
+    close = stop
+
+
 QT_MODS = {"ctrl": 0x04000000, "control": 0x04000000, "alt": 0x08000000, "shift": 0x02000000,
            "meta": 0x10000000, "super": 0x10000000}
 
@@ -974,6 +1135,9 @@ def main() -> None:
     ap.add_argument("--filter", choices=filters.FILTERS, default="off",
                     help="scaling/sharpening filter (GPU): " + ", ".join(filters.FILTERS))
     ap.add_argument("--sharpness", type=float, default=0.5, help="0..1, for fsr / sgsr / bcas")
+    ap.add_argument("--renderer", choices=["auto", "rust", "python"], default="auto",
+                    help="overlay presenter: the Rust renderer (renderer/, used when built) or the "
+                         "Python/GTK one (tools/phase0/overlay.py); auto falls back to Python")
     ap.add_argument("--gpu-capture", action="store_true",
                     help="zero-copy capture: show the window's dma-bufs directly instead of copying "
                          "frames through system memory (overlay only, not with a filter)")
@@ -1051,6 +1215,7 @@ def main() -> None:
     notify = Notifier()
     state = {"pipe": None, "mpv": None, "restart_id": 0, "restarts": 0, "formats": 0, "hud": None,
              "dmabuf_ok": True,  # cleared for the session if KWin or the GPU can't do it
+             "rust_ok": True,    # cleared for the session if the Rust renderer fails to start
              "active": False, "target": None, "t0": None, "pid": None}
     half_rate = {"tries": 0, "seen_full": False, "last": 0.0}  # see half_rate_watch()
 
@@ -1082,6 +1247,12 @@ def main() -> None:
         # Target by object serial: with pipewiresrc >= 1.x, `path=<node id>` may be
         # ignored and silently fall back to the default source (e.g. the webcam).
         serial = props.get("pipewire-serial")
+        if isinstance(state["mpv"], RustSink):
+            # The renderer owns the stream: capture, overlay and filters.
+            state["mpv"].start(fd, serial)
+            state["pipe"] = "rust"
+            state["stream_t0"] = time.monotonic()
+            return
         target = f"target-object={serial}" if serial is not None else f"path={node}"
         zero_copy = bool(state["mpv"] and state["mpv"].zero_copy)
         if zero_copy:
@@ -1119,7 +1290,9 @@ def main() -> None:
             state["restart_id"] = 0
         old = state["pipe"]
         state["pipe"], state["hud"] = None, None
-        if old is not None:
+        if old == "rust":
+            state["mpv"].stop()
+        elif old is not None:
             old.get_bus().remove_signal_watch()
             old.set_state(Gst.State.NULL)
         portal.close_session()
@@ -1193,7 +1366,8 @@ def main() -> None:
                        "performance": args.performance, "hud": not args.no_hud, "gpu": args.gpu,
                        "toggle_keys": args.toggle_keys, "filter": args.filter, "sharpness": args.sharpness,
                        "audio_sync": not args.no_audio_sync, "audio_offset_ms": args.audio_offset,
-                       "gpu_capture": args.gpu_capture})
+                       "gpu_capture": args.gpu_capture},
+             renderer=("rust" if isinstance(state["mpv"], RustSink) else "python") if state["mpv"] else None)
 
     def audio_target_ms() -> float:
         mpv = state["mpv"]
@@ -1213,11 +1387,38 @@ def main() -> None:
         # Filters run in GL on system-memory frames, and mpv reads raw stdin.
         return args.gpu_capture and args.sink == "overlay" and args.filter == "off" and state["dmabuf_ok"]
 
+    def use_rust() -> bool:
+        return (args.sink == "overlay" and args.renderer != "python" and state["rust_ok"]
+                and (rust_renderer() is not None or args.renderer == "rust"))
+
     def new_sink():
         if not has_presenter:
             return None
+        if use_rust():
+            return RustSink(args, on_format=rust_resized, on_died=rust_died)
         return MpvSink(args, Gst, cad, zero_copy=use_zero_copy(),
                        on_import_failed=lambda: GLib.idle_add(fallback_to_shm))
+
+    def rust_resized(w, h):
+        # Same KWin limitation as the GStreamer path: a window cast that
+        # renegotiates to a new size stops producing frames. Reconnect.
+        print(f"[probe] source resized to {w}x{h} — reconnecting", flush=True)
+        schedule_restart()
+        return False
+
+    def rust_died(got_frames: bool):
+        if not state["active"] or not isinstance(state["mpv"], RustSink):
+            return False
+        if not got_frames and args.renderer == "auto":
+            # Couldn't even start (no Vulkan device, no layer-shell...): use the
+            # Python presenter for the rest of the session.
+            print("[probe] Rust renderer failed to start; falling back to the Python presenter", flush=True)
+            emit("error", message="The Rust renderer could not start; using the Python presenter instead.")
+            state["rust_ok"] = False
+            restart_presenter()
+        else:
+            deactivate("renderer stopped")
+        return False
 
     def fallback_to_shm():
         if state["dmabuf_ok"]:
@@ -1351,7 +1552,7 @@ def main() -> None:
                 args.no_hud = not bool(cmd["hud"])
                 if state["hud"] is not None:
                     state["hud"].set_property("silent", args.no_hud)
-                if state["mpv"] and state["mpv"].zero_copy and args.no_hud:
+                if state["mpv"] and (isinstance(state["mpv"], RustSink) or state["mpv"].zero_copy) and args.no_hud:
                     state["mpv"].set_hud("")
             filter_changed = False
             if "filter" in cmd and cmd["filter"] in filters.FILTERS and cmd["filter"] != args.filter:
@@ -1381,7 +1582,9 @@ def main() -> None:
                 restart_presenter()
             elif filter_changed:
                 mpv = state["mpv"]
-                if mpv and mpv.zero_copy != use_zero_copy():
+                if isinstance(mpv, RustSink):
+                    mpv.set_filter(args.filter, args.sharpness)  # applied on the next frame
+                elif mpv and mpv.zero_copy != use_zero_copy():
                     restart_presenter()  # filters need system-memory frames (and back)
                 else:
                     rebuild_stream()
@@ -1462,13 +1665,13 @@ def main() -> None:
     def progress():
         mpv = state["mpv"]
         if state["active"]:
-            d, u = cad.recent(5.0)
+            d, u = capture_rates(5.0)
             extra = (f" base={mpv.base_fps(5.0):.1f}fps output={mpv.output_fps(5.0):.1f}fps"
                      f" (written={mpv.recent(5.0)})") if mpv and mpv.proc else ""
             print(f"[probe] t+{time.monotonic() - state['t0']:.0f}s last5s: delivered={d}fps unique={u}fps{extra} "
                   f"dups_total={cad.dups} reconnects={state['restarts']}", flush=True)
-        if mpv and mpv.proc and mpv.proc.poll() is not None:
-            deactivate("presenter closed")
+        if mpv and mpv.proc and mpv.proc.poll() is not None and not isinstance(mpv, RustSink):
+            deactivate("presenter closed")  # the Rust renderer reports its own exit (rust_died)
         return True
 
     GLib.timeout_add_seconds(5, progress)
@@ -1484,26 +1687,40 @@ def main() -> None:
     # Browsers dip for a second or two all the time (YouTube in Chrome: ~53
     # fps with drops to 37), so every one of the last 4 seconds must sit in
     # the band, within a few fps of each other, before we reconnect.
+    def capture_seconds() -> tuple[list[int], float]:
+        """Delivered frames in each of the last 4 seconds, and the median gap (s)."""
+        mpv, now = state["mpv"], time.monotonic()
+        if isinstance(mpv, RustSink):
+            return mpv.capture_seconds()[-4:], mpv.median_gap()
+        recent = [t for t in cad.t[-500:] if now - t <= 4.0]
+        gaps = sorted(b - a for a, b in zip(recent, recent[1:]))
+        return [sum(1 for t in recent if k <= now - t < k + 1) for k in range(4)], (gaps[len(gaps) // 2] if gaps else 0.0)
+
+    def capture_rates(window: float) -> tuple[float, float]:
+        """Delivered and unique (new content) capture fps."""
+        mpv = state["mpv"]
+        if isinstance(mpv, RustSink):
+            return mpv.recent(window), mpv.base_fps(window)
+        return cad.recent(window)
+
     def half_rate_watch():
         if not state["active"] or not state["pipe"] or state["restart_id"]:
             return True
         now = time.monotonic()
         if now - state.get("stream_t0", now) < 4.5:
             return True  # let a new stream settle (and fill the 4 s window)
-        recent = [t for t in cad.t[-500:] if now - t <= 4.0]
-        if len(recent) < 20:
+        per_second, median_gap = capture_seconds()
+        if len(per_second) < 4 or sum(per_second) < 20:
             return True  # paused / static window
-        per_second = [sum(1 for t in recent if k <= now - t < k + 1) for k in range(4)]
         rate = sum(per_second) / 4
         if rate > 48:
             half_rate.update(tries=0, seen_full=True)
             return True
         if max(per_second) - min(per_second) > 6:
             return True  # fluctuating: the app's own pace, not a stuck capture
-        gaps = sorted(b - a for a, b in zip(recent, recent[1:]))
         if all(31 <= r <= 48 for r in per_second):
             limit = 3
-        elif all(27 <= r <= 32 for r in per_second) and 0.030 <= gaps[len(gaps) // 2] <= 0.0367:
+        elif all(27 <= r <= 32 for r in per_second) and 0.030 <= median_gap <= 0.0367:
             limit = 2 if half_rate["seen_full"] else 1
         else:
             return True
@@ -1521,11 +1738,12 @@ def main() -> None:
         mpv = state["mpv"]
         if state["active"] and mpv and mpv.proc:
             emit("stats", base=round(mpv.base_fps(2.0), 1), output=round(mpv.output_fps(2.0), 1),
-                 capture=round(cad.recent(2.0)[1], 1), reconnects=state["restarts"],
+                 capture=round(capture_rates(2.0)[1], 1), reconnects=state["restarts"],
                  audio_delay_ms=round(audio.delay_ms) if audio.sink else None, audio_streams=audio.streams,
                  processing_ms=round(mpv.proc_ms, 1) if mpv.proc_ms is not None else None,
                  capture_mode="gpu" if mpv.zero_copy else "memory",
-                 gpu_capture_unavailable=not state["dmabuf_ok"])
+                 gpu_capture_unavailable=not state["dmabuf_ok"],
+                 renderer="rust" if isinstance(mpv, RustSink) else "python")
         return True
 
     if args.ipc:
@@ -1535,7 +1753,7 @@ def main() -> None:
         mpv = state["mpv"]
         if mpv and mpv.proc:
             text = f"{mpv.base_fps():.0f} / {mpv.output_fps():.0f}"
-            if mpv.zero_copy:
+            if isinstance(mpv, RustSink) or mpv.zero_copy:
                 mpv.set_hud("" if args.no_hud else text)
             else:
                 mpv.hud_text = text

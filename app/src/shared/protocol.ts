@@ -64,6 +64,8 @@ export interface Checks {
   layer_shell: boolean;
   pipewire_capture: boolean;
   display: { width: number; height: number; hz: number } | null;
+  /** path of the built Rust renderer, null when only the Python presenter is available */
+  renderer: string | null;
 }
 
 export interface StateEvent {
@@ -72,6 +74,8 @@ export interface StateEvent {
   reason: string | null;
   target: { app_id: string | null; title: string | null } | null;
   settings: Settings;
+  /** presenter in use while active */
+  renderer?: "rust" | "python" | null;
 }
 
 export interface ReadyEvent {
@@ -97,6 +101,7 @@ export interface StatsEvent {
   capture_mode: "gpu" | "memory";
   /** GPU capture was requested but KWin or the GPU can't do it (this session) */
   gpu_capture_unavailable: boolean;
+  renderer?: "rust" | "python";
 }
 
 export type BackendEvent =

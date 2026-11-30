@@ -13,7 +13,7 @@
 TweenGlass captures a window and re-presents it from its own Vulkan process in an always-on-top, **click-through** overlay. Because the overlay is a Vulkan app, your installed [lsfg-vk](https://github.com/PancakeTAS/lsfg-vk) layer interpolates it, using the frame generation from Lossless Scaling.
 
 ```
-any window ─(xdg-desktop-portal ScreenCast + PipeWire)─► capture ─► [GPU filter] ─► overlay (GTK4/Vulkan, layer-shell)
+any window ─(xdg-desktop-portal ScreenCast + PipeWire)─► capture ─► [GPU filter] ─► overlay (Vulkan, layer-shell)
                                                                                       │ only new content frames
                                                                                       ▼
                                                                          lsfg-vk (installed by you) ─► display
@@ -33,7 +33,8 @@ the window's audio ─► PipeWire delay (= video latency) ─► your speakers/
 - Linux, Wayland session, **KDE Plasma 6** (the only tested desktop).
 - [lsfg-vk](https://github.com/PancakeTAS/lsfg-vk) installed, and **Lossless Scaling** owned and installed through Steam. Any Steam library folder works.
 - A Vulkan GPU. On hybrid laptops the overlay runs on the dedicated GPU.
-- GStreamer 1.24+ with `pipewiresrc` and the GL elements (gst-plugins-base/good/bad), `python-gobject`, `gtk4`, `gtk4-layer-shell`.
+- [Rust](https://rustup.rs) to build the renderer (capture, overlay and filters, `renderer/`). It needs the PipeWire headers and clang at build time.
+- `python-gobject` and GStreamer 1.24+ with `pipewiresrc` (gst-plugins-base/good/bad), for the orchestrator (portal, shortcuts, A/V sync). Without the Rust renderer, TweenGlass falls back to a slower Python presenter that also needs `gtk4` and `gtk4-layer-shell`.
 - PipeWire with `pw-loopback`, `pw-metadata` and `pactl` (for A/V sync).
 - [Bun](https://bun.sh) (or npm) to build the app.
 
@@ -43,7 +44,9 @@ TweenGlass does **not** include lsfg-vk or any Lossless Scaling file. It detects
 
 ```sh
 git clone https://github.com/PedroL22/tweenglass
-cd tweenglass/app
+cd tweenglass/renderer
+cargo build --release                       # the renderer (Diagnostics shows whether it was found)
+cd ../app
 bun install
 bun run build
 scripts/install-desktop-entry.sh            # "TweenGlass" in the app menu
@@ -78,7 +81,7 @@ While frame generation is on, TweenGlass moves the captured app's audio streams 
 
 ### Filters
 
-Filters run on the GPU, in OpenGL (ES) shaders, between the capture and frame generation.
+Filters run on the GPU that presents the overlay, as Vulkan shaders, between the capture and frame generation. They cost under 1 ms per frame at 1440p, so they don't lower the frame rate.
 
 | Filter | Good for | Source |
 |---|---|---|
@@ -93,7 +96,7 @@ Filters run on the GPU, in OpenGL (ES) shaders, between the capture and frame ge
 
 - Upscalers only change the image when the window is **smaller than the screen**. On fullscreen video they work as sharpening, or do nothing.
 - A smaller window is stretched to the screen, but clicks still go to the real (small) window below. That is fine for video or keyboard-driven games, not for mouse use.
-- Each filter adds a few ms of video delay (up to ~15 ms for FSR/BCAS at 1080p). A/V sync compensates for it.
+- With the Python presenter (no Rust renderer built) filters run in OpenGL on the iGPU instead and are slow: at 1440p they cut 60 fps video to ~15 fps.
 - Not available: **LS1** (closed-source, part of Lossless Scaling itself), and not yet: NIS, Anime4K, xBR.
 
 ### Games?
@@ -112,6 +115,7 @@ Filters run on the GPU, in OpenGL (ES) shaders, between the capture and frame ge
 ## Development
 
 - `cd app && bun run dev`: the UI with hot reload. It drives the backend (`tools/phase0/probe.py --ipc`) over JSON lines on stdio. The protocol is in [`app/src/shared/protocol.ts`](app/src/shared/protocol.ts).
+- The backend hands each window cast to the Rust renderer (`renderer/`, JSON lines on its stdin/stdout, see `renderer/src/main.rs`); `--renderer python` forces the old presenter. Filter shaders are generated from `tools/phase0/filters.py` by `renderer/shaders/gen.py` (needs `glslc`); the SPIR-V is committed.
 - Settings are stored in `~/.config/TweenGlass/settings.json`, and the log in `~/.config/TweenGlass/tweenglass.log`.
 - The backend also runs on its own: `/usr/bin/python3 tools/phase0/probe.py --multiplier 2 [--filter fsr]`. Use `Ctrl+Alt+S` to toggle and `Meta+Alt+Q` to quit; see `--help`.
 - Measurements and findings are in [`docs/phase0-results.md`](docs/phase0-results.md), and the roadmap in [`docs/plan.md`](docs/plan.md).

@@ -64,6 +64,7 @@ export function DoctorPanel({ b, t, version }: { b: BackendView; t: Strings; ver
               <Check ok={isKde && c.wayland} label={t.checkSession} detail={`${c.desktop || "?"} · ${c.wayland ? "Wayland" : "X11"}`} />
               <Check ok={c.layer_shell} label={t.checkLayerShell} detail={c.layer_shell ? null : t.missing} />
               <Check ok={c.pipewire_capture} label={t.checkCapture} detail={c.pipewire_capture ? null : t.missing} />
+              <Check ok={!!c.renderer} label={t.checkRenderer} detail={c.renderer ?? t.rendererMissing} />
               {c.display && (
                 <li className="flex items-center gap-3 py-1.5 text-sm">
                   <Monitor className="size-4 text-muted-foreground" />
