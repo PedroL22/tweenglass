@@ -10,13 +10,17 @@ use crate::util;
 use crate::Event;
 use anyhow::Result;
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use zbus::blocking::Connection;
 
 pub const NAME: &str = "dev.tweenglass.Probe";
 pub const PATH: &str = "/dev/tweenglass/Probe";
 const SCRIPT: &str = "tweenglass_probe_shortcuts";
-const ACTIONS: [&str; 3] = ["TweenGlassProbeToggle", "TweenGlassProbeToggleAltGr", "TweenGlassProbeStop"];
+const TOGGLE_ACTION: &str = "TweenGlassProbeToggle";
+const ACTIONS: [&str; 3] = [TOGGLE_ACTION, "TweenGlassProbeToggleAltGr", "TweenGlassProbeStop"];
+const LIST_WINDOWS: &str = "tweenglass_list_windows";
+const FOCUS_WINDOW: &str = "tweenglass_focus_window";
+const ONESHOTS: [&str; 2] = [LIST_WINDOWS, FOCUS_WINDOW];
 
 struct Callbacks {
     tx: Sender<Event>,
@@ -107,11 +111,31 @@ impl Kwin {
             NAME,
             zbus::fdo::RequestNameFlags::ReplaceExisting | zbus::fdo::RequestNameFlags::AllowReplacement,
         )?;
-        Ok(Self { conn: conn.clone(), ok: false, conflicts: Vec::new(), altgr: None })
+        let k = Self { conn: conn.clone(), ok: false, conflicts: Vec::new(), altgr: None };
+        for name in ONESHOTS {
+            k.unload(name); // left behind by a run that exited before unloading them
+        }
+        Ok(k)
     }
 
     fn scripting(&self, method: &str, body: &impl ScriptArgs) -> Option<zbus::Message> {
         body.call(&self.conn, method)
+    }
+
+    fn script_loaded(&self, name: &str) -> Option<bool> {
+        self.scripting("isScriptLoaded", &(name,))?.body().deserialize::<bool>().ok()
+    }
+
+    /// Unload a script and wait until KWin has really dropped it. KWin deletes
+    /// it later (deleteLater): loading the same name before that fails, and the
+    /// old script's shortcut actions dying after the new ones registered would
+    /// switch the shared kglobalaccel actions off.
+    fn unload(&self, name: &str) {
+        let _ = self.scripting("unloadScript", &(name,));
+        let t = Instant::now();
+        while self.script_loaded(name) == Some(true) && t.elapsed() < Duration::from_secs(1) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn run_script(&self, js: &str, name: &str) -> bool {
@@ -121,18 +145,40 @@ impl Kwin {
         if std::fs::write(&path, js).is_err() {
             return false;
         }
-        let _ = self.scripting("unloadScript", &(name,));
+        self.unload(name);
+        let taken = self.script_ids();
         let Some(reply) = self.scripting("loadScript", &(path.to_string_lossy().as_ref(), name)) else { return false };
         let Ok(id) = reply.body().deserialize::<i32>() else { return false };
         if id < 0 {
             return false;
+        }
+        if taken.contains(&id) {
+            // KWin numbers a new script by how many are loaded, so once a lower
+            // number was unloaded the new one can collide with a script still
+            // loaded. Ours then gets no D-Bus object, and `run` on that path
+            // reaches the other script (already running: a no-op), so ours
+            // would never run. `start` runs every loaded script not yet running.
+            eprintln!("[backend] KWin script number {id} is taken; starting {name} with Scripting.start");
+            return self.scripting("start", &()).is_some();
         }
         self.conn
             .call_method(Some("org.kde.KWin"), format!("/Scripting/Script{id}").as_str(), Some("org.kde.kwin.Script"), "run", &())
             .is_ok()
     }
 
-    /// Run a script once and unload it a moment later (on a helper thread).
+    /// Numbers of the scripts KWin serves on D-Bus (/Scripting/Script<N>).
+    fn script_ids(&self) -> Vec<i32> {
+        let xml = self
+            .conn
+            .call_method(Some("org.kde.KWin"), "/Scripting", Some("org.freedesktop.DBus.Introspectable"), "Introspect", &())
+            .ok()
+            .and_then(|r| r.body().deserialize::<String>().ok())
+            .unwrap_or_default();
+        script_ids_in(&xml)
+    }
+
+    /// Run a script once and unload it a moment later (on a helper thread;
+    /// `shutdown` unloads it if we exit first).
     fn oneshot(&self, js: &str, name: &'static str) -> bool {
         let ok = self.run_script(js, name);
         let conn = self.conn.clone();
@@ -180,15 +226,66 @@ registerShortcut("TweenGlassProbeToggle", "TweenGlass: frame generation on/off f
         }
         self.ok = self.run_script(&js, SCRIPT);
         if self.ok {
-            eprintln!(
-                "[backend] {toggle_keys}{} = frame generation on/off for the active window",
-                self.altgr.as_ref().map(|a| format!(" (or {a})")).unwrap_or_default()
-            );
-            self.conflicts = self.shortcut_conflicts(toggle_keys, "TweenGlassProbeToggle");
+            self.conflicts = self.shortcut_conflicts(toggle_keys, TOGGLE_ACTION);
+            // a script started with Scripting.start runs a moment later
+            let t = Instant::now();
+            let mut problem = self.shortcut_problem();
+            while problem.is_some() && t.elapsed() < Duration::from_secs(1) {
+                std::thread::sleep(Duration::from_millis(20));
+                problem = self.shortcut_problem();
+            }
+            match problem {
+                None => eprintln!(
+                    "[backend] {toggle_keys}{} = frame generation on/off for the active window",
+                    self.altgr.as_ref().map(|a| format!(" (or {a})")).unwrap_or_default()
+                ),
+                Some(p) => eprintln!("[backend] WARNING: registered {toggle_keys} but it is not bound ({p})"),
+            }
         } else {
             self.conflicts.clear();
             eprintln!("[backend] WARNING: could not register KWin shortcuts (KDE Plasma only)");
         }
+    }
+
+    /// Why the toggle shortcut would do nothing right now, or None when it is
+    /// bound (or KWin can't be asked). kglobalaccel can lose the action while
+    /// the script still runs, and nothing tells us: the keys then silently stop.
+    pub fn shortcut_problem(&self) -> Option<String> {
+        if !self.ok {
+            // registered nothing: only worth retrying where KWin runs
+            return self.kwin_running().then(|| "the KWin script is not loaded".into());
+        }
+        if self.script_loaded(SCRIPT)? {
+            let reply = self
+                .conn
+                .call_method(
+                    Some("org.kde.kglobalaccel"),
+                    "/kglobalaccel",
+                    Some("org.kde.KGlobalAccel"),
+                    "shortcutKeys",
+                    &(vec!["kwin", TOGGLE_ACTION, "", ""],),
+                )
+                .ok()?;
+            // one QKeySequence (up to 4 chords) per key; empty when the action is gone
+            let keys = reply.body().deserialize::<Vec<(Vec<i32>,)>>().ok()?;
+            keys.iter().all(|k| k.0.iter().all(|c| *c == 0)).then(|| "kglobalaccel has no key for it".into())
+        } else {
+            Some("the KWin script was unloaded".into())
+        }
+    }
+
+    fn kwin_running(&self) -> bool {
+        self.conn
+            .call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "NameHasOwner",
+                &("org.kde.KWin",),
+            )
+            .ok()
+            .and_then(|r| r.body().deserialize::<bool>().ok())
+            .unwrap_or(false)
     }
 
     /// Other kglobalaccel actions bound to the same keys. kglobalaccel lets an
@@ -235,7 +332,7 @@ for (const w of workspace.windowList()) {{
 callDBus("{n}", "{p}", "{n}", "Windows", JSON.stringify(out));
 "#
             ),
-            "tweenglass_list_windows",
+            LIST_WINDOWS,
         )
     }
 
@@ -245,22 +342,41 @@ callDBus("{n}", "{p}", "{n}", "Windows", JSON.stringify(out));
             &format!(
                 "for (const w of workspace.windowList()) if (String(w.internalId) === {wid}) {{\n    w.minimized = false; workspace.activeWindow = w;\n}}"
             ),
-            "tweenglass_focus_window",
+            FOCUS_WINDOW,
         )
     }
 
     pub fn close(&mut self) {
         if self.ok {
             self.ok = false;
-            let _ = self.scripting("unloadScript", &(SCRIPT,));
+            self.unload(SCRIPT);
+        }
+    }
+
+    /// Unload everything we loaded into KWin, the one-shot scripts included: a
+    /// script left loaded makes KWin hand its number to the next script loaded.
+    pub fn shutdown(&mut self) {
+        self.close();
+        for name in ONESHOTS {
+            if self.script_loaded(name) == Some(true) {
+                self.unload(name);
+            }
         }
     }
 }
 
 impl Drop for Kwin {
     fn drop(&mut self) {
-        self.close();
+        self.shutdown();
     }
+}
+
+fn script_ids_in(introspection: &str) -> Vec<i32> {
+    introspection
+        .split("<node name=\"Script")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next()?.parse().ok())
+        .collect()
 }
 
 /// org.kde.kwin.Scripting calls with typed bodies.
@@ -276,7 +392,14 @@ impl<T: serde::Serialize + zbus::zvariant::DynamicType> ScriptArgs for T {
 
 #[cfg(test)]
 mod tests {
-    use super::qt_key_code;
+    use super::{qt_key_code, script_ids_in};
+
+    #[test]
+    fn script_ids_from_introspection() {
+        let xml = r#"<node><interface name="org.kde.kwin.Scripting"/><node name="Script1"/><node name="Script12"/><node name="Other"/></node>"#;
+        assert_eq!(script_ids_in(xml), vec![1, 12]);
+        assert!(script_ids_in("<node></node>").is_empty());
+    }
 
     #[test]
     fn key_codes_match_kglobalaccel() {

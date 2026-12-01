@@ -193,6 +193,9 @@ struct App {
     pending_activate: Option<(Instant, String, String, Option<u32>)>,
     half_rate: HalfRate,
     audio_ticks: u32,
+    /// failed attempts to restore a lost toggle shortcut (0 = it works)
+    shortcut_failures: u32,
+    shortcut_retry_at: Option<Instant>,
     quit: bool,
 }
 
@@ -702,6 +705,51 @@ impl App {
         }
     }
 
+    /// Keep the toggle shortcut alive. Nothing tells us when it stops working
+    /// (our KWin script never ran, was unloaded, or kglobalaccel lost the
+    /// action), and the keys then silently do nothing until a restart: notice
+    /// it and register again.
+    fn shortcut_watch(&mut self) {
+        if self.shortcut_retry_at.is_some_and(|t| Instant::now() < t) {
+            return;
+        }
+        let keys = self.s.toggle_keys.clone();
+        let quit_keys = (!self.s.ipc).then(|| self.s.stop_keys.clone());
+        let Some(k) = self.kwin.as_mut() else { return };
+        let Some(problem) = k.shortcut_problem() else {
+            if self.shortcut_failures > 0 {
+                eprintln!("[backend] {keys} works again");
+                self.shortcut_failures = 0;
+                self.shortcut_retry_at = None;
+                self.emit_ready();
+            }
+            return;
+        };
+        eprintln!("[backend] {keys} stopped working ({problem}) — registering it again");
+        k.register(&keys, quit_keys.as_deref());
+        let Some(problem) = k.shortcut_problem() else {
+            eprintln!("[backend] {keys} restored");
+            self.shortcut_failures = 0;
+            self.shortcut_retry_at = None;
+            self.emit_ready();
+            return;
+        };
+        self.shortcut_failures += 1;
+        let wait = Duration::from_secs((5u64 << self.shortcut_failures.min(6)).min(300));
+        self.shortcut_retry_at = Some(Instant::now() + wait);
+        eprintln!("[backend] WARNING: could not restore {keys} ({problem}); retrying in {}s", wait.as_secs());
+        if self.shortcut_failures == 1 {
+            let conflicts = self.kwin.as_ref().map(|k| k.conflicts.join("; ")).unwrap_or_default();
+            let body = if conflicts.is_empty() {
+                "Use the window list in the app meanwhile.".to_string()
+            } else {
+                format!("Also bound to {conflicts}. Free it in System Settings → Shortcuts.")
+            };
+            self.notify(&format!("TweenGlass: {keys} stopped working"), &body, true);
+        }
+        self.emit_ready();
+    }
+
     fn progress(&self) {
         if self.active {
             eprintln!(
@@ -820,6 +868,8 @@ fn main() -> Result<()> {
         pending_activate: None,
         half_rate: HalfRate { tries: 0, seen_full: false, last: None },
         audio_ticks: 0,
+        shortcut_failures: 0,
+        shortcut_retry_at: None,
         quit: false,
     };
     if app.renderer_exe.is_none() {
@@ -846,8 +896,8 @@ fn main() -> Result<()> {
     }
 
     let started = Instant::now();
-    let mut next = [Instant::now(); 5]; // stats, hud, audio, watchdog, progress
-    let periods = [1000, 500, 1000, 1000, 5000].map(Duration::from_millis);
+    let mut next = [Instant::now(); 6]; // stats, hud, audio, watchdog, progress, shortcut
+    let periods = [1000, 500, 1000, 1000, 5000, 5000].map(Duration::from_millis);
     while !app.quit && !SIGNALLED.load(Ordering::Relaxed) {
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(ev) => app.on_event(ev),
@@ -872,6 +922,7 @@ fn main() -> Result<()> {
                     2 => app.audio_tick(),
                     3 => app.half_rate_watch(),
                     4 => app.progress(),
+                    5 => app.shortcut_watch(),
                     _ => {}
                 }
             }
@@ -884,7 +935,7 @@ fn main() -> Result<()> {
     app.deactivate("quit", true);
     app.audio.stop();
     if let Some(k) = app.kwin.as_mut() {
-        k.close();
+        k.shutdown();
     }
     Ok(())
 }
