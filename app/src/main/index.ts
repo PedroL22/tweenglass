@@ -12,6 +12,7 @@ import {
   type ThemePref,
 } from "../shared/protocol";
 import { fmt, type Strings, strings } from "../shared/i18n";
+import { type ColorScheme, readColorScheme, watchColorScheme } from "./appearance";
 import { Backend, backendScript } from "./backend";
 import { iconFor } from "./icons";
 
@@ -238,8 +239,17 @@ if (!app.requestSingleInstanceLock()) {
 } else {
   app.on("second-instance", showWindow);
 
-  void app.whenReady().then(() => {
-    t = strings(app.getLocale() || process.env.LANG || "en");
+  // Chromium guesses the scheme from the GTK theme name; follow the desktop's real one instead.
+  // This drives prefers-color-scheme in the page, the tray glyph and the window background.
+  let stopWatchingScheme: (() => void) | null = null;
+  const followScheme = (scheme: ColorScheme) => {
+    nativeTheme.themeSource = scheme ?? "system";
+  };
+
+  void app.whenReady().then(async () => {
+    t = strings(app.getPreferredSystemLanguages()[0] || app.getLocale() || process.env.LANG || "en");
+    followScheme(await readColorScheme());
+    stopWatchingScheme = watchColorScheme(followScheme);
     log(`starting TweenGlass ${app.getVersion()} (backend: ${backendScript(app.getAppPath())})`);
     tray = new Tray(trayIcon(false));
     tray.on("click", showWindow);
@@ -258,6 +268,7 @@ if (!app.requestSingleInstanceLock()) {
   app.on("before-quit", (e) => {
     if (quitting) return;
     quitting = true;
+    stopWatchingScheme?.();
     e.preventDefault();
     void backend.stop().finally(() => {
       tray?.destroy();
